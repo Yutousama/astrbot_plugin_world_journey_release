@@ -94,6 +94,7 @@ class WorldJourneyPlugin(Star):
         self._photo_task: asyncio.Task[None] | None = None
         self._diary_task: asyncio.Task[None] | None = None
         self._diary_lock = asyncio.Lock()
+        self._diary_notify_lock = asyncio.Lock()
         self._diary_next_attempt = 0.0
         self._recent_reports: list[str] = []
         self._report_target = ""
@@ -249,6 +250,10 @@ class WorldJourneyPlugin(Star):
             except Exception as exc:
                 return f"旅行工具暂时不可用：{exc}"
             text = str(result.get("text") or "")
+            if name == "journey_diary_write":
+                # 模型主动写日记也补上推送；失败只记日志，不能影响工具结果。
+                with contextlib.suppress(Exception):
+                    await plugin._after_tool_diary_write(kwargs, result)
             return ("⚠ " + text) if result.get("isError") else text
 
         return handler
@@ -531,27 +536,78 @@ class WorldJourneyPlugin(Star):
             return ""
         return str(self.state.get("last_umo") or "").strip()
 
-    async def _notify_diary_written(self, snap: dict[str, Any], date_key: str, body: str) -> None:
-        """把刚写完的日记推给主要通知人；发不出去只记日志，日记已经落盘了。"""
-        if not bool(self.cfg.get("diary_notify", True)):
+    async def _after_tool_diary_write(self, args: dict[str, Any], result: dict[str, Any]) -> None:
+        """模型主动调 `journey_diary_write` 成功后：当天日记补推送。
+
+        只推「她当地今天」这一篇；补写历史日期不推，免得把旧日记突然发出来。
+        当天已经推过（自动日记或上一次工具写）就不重复推。
+        """
+        text = str(result.get("text") or "")
+        if result.get("isError") and "只存到本机" not in text:
             return
-        target = self._diary_notify_target()
-        if not target:
-            logger.info(
-                "[world-journey] 日记没处推送：diary_notify_target / event_target / 最近会话都是空的。"
-            )
+        date_key = str(args.get("dateKey") or "").strip()
+        if not date_key:
+            match = re.search(r"写好了，(\d{4}-\d{2}-\d{2})", text)
+            if match:
+                date_key = match.group(1)
+        if not date_key:
             return
-        place = snap.get("place") if isinstance(snap.get("place"), dict) else {}
-        city = str((place or {}).get("name") or "").strip()
-        header = f"📖 {date_key} 的日记写好了" + (f"（{city}）" if city else "") + "："
         try:
-            for chunk in self._split_text(f"{header}\n\n{body}"):
-                ok = await self.context.send_message(target, MessageChain([Plain(chunk)]))
-                if ok is False:
-                    raise RuntimeError(f"没有找到匹配的平台/会话：{target}")
-            logger.info("[world-journey] 日记已推送给主要通知人：%s", target)
-        except Exception as exc:
-            logger.warning("[world-journey] 日记推送失败（%s）：%s", date_key, exc)
+            snap = await self.bridge.status()
+        except Exception:
+            return
+        today = str(snap.get("dateKey") or "").strip()
+        if not today or date_key != today:
+            return
+        if str(self.state.get("diary_notified_date") or "") == date_key:
+            return
+        body = str(args.get("body") or "").strip()
+        if not body:
+            with contextlib.suppress(Exception):
+                for entry in read_diary_entries(self._diary_dirs(snap)):
+                    if entry.date_key == date_key:
+                        body = str(entry.body or "").strip()
+                        break
+        if not body:
+            return
+        # 先记「今天已写」，让 23:00 的自动日记直接跳过，不再生成第二篇。
+        self.state["diary_written_date"] = date_key
+        self._save_state()
+        if await self._notify_diary_written(snap, date_key, body):
+            logger.info("[world-journey] 工具写日记已推送：%s", date_key)
+
+    async def _notify_diary_written(self, snap: dict[str, Any], date_key: str, body: str) -> bool:
+        """把刚写完的日记推给主要通知人；发不出去只记日志，日记已经落盘了。
+
+        同一天只推一次：`diary_notified_date` 会持久化到 plugin_state.json，
+        自动日记和工具写共用这一道防重（推送失败不记，留待下次再试）。
+        """
+        if not bool(self.cfg.get("diary_notify", True)):
+            return False
+        async with self._diary_notify_lock:
+            if str(self.state.get("diary_notified_date") or "") == date_key:
+                return False
+            target = self._diary_notify_target()
+            if not target:
+                logger.info(
+                    "[world-journey] 日记没处推送：diary_notify_target / event_target / 最近会话都是空的。"
+                )
+                return False
+            place = snap.get("place") if isinstance(snap.get("place"), dict) else {}
+            city = str((place or {}).get("name") or "").strip()
+            header = f"📖 {date_key} 的日记写好了" + (f"（{city}）" if city else "") + "："
+            try:
+                for chunk in self._split_text(f"{header}\n\n{body}"):
+                    ok = await self.context.send_message(target, MessageChain([Plain(chunk)]))
+                    if ok is False:
+                        raise RuntimeError(f"没有找到匹配的平台/会话：{target}")
+                self.state["diary_notified_date"] = date_key
+                self._save_state()
+                logger.info("[world-journey] 日记已推送给主要通知人：%s", target)
+                return True
+            except Exception as exc:
+                logger.warning("[world-journey] 日记推送失败（%s）：%s", date_key, exc)
+                return False
 
     def _diary_instruction(self, snap: dict[str, Any]) -> str:
         lines = [
@@ -1710,6 +1766,8 @@ class WorldJourneyPlugin(Star):
                         "last_seq": int(raw.get("last_seq", 0) or 0),
                         "last_umo": str(raw.get("last_umo") or ""),
                         "event_log_id": str(raw.get("event_log_id") or ""),
+                        "diary_written_date": str(raw.get("diary_written_date") or ""),
+                        "diary_notified_date": str(raw.get("diary_notified_date") or ""),
                     }
         except Exception:
             pass
