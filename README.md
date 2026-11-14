@@ -498,8 +498,14 @@ user 内容块，不修改 `system_prompt`、不写入会话历史，避免系�
     和「极简提示词」也只对相册生效，出图风格两边对不上；
   - 小时按上游口径**四舍五入**（18:40 按 19 点判光），不再出现「她说明天亮了而图里是黑夜」；
 - 不经过上游 `journey.photo`，所以不会和相册照片重复；
+- **配图失败会在汇报末尾补一句小尾巴**，例如
+  `（本来想配一张自拍，生图没成功：HTTP 400：images[].image_url is required）`；
+  关着自拍时说成「本来想配一张现场的图」。只有**真的试过了且失败**才有这句：
+  `report_image_mode=off`、概率没抽中、事件本身已带照片，都不补。
+  原因取自 sidecar 那句错误并压缩过（优先取 `message`，其次 `HTTP <码>`，上限 60 字），
+  不写进聊天就得去翻 `logs/sidecar.log`。
 - 事件本身已有照片时跳过；
-- 生图失败只发文字，并写 `sidecar.log`；
+- 生图失败只发文字（加上面那句尾巴），并写 `sidecar.log`；
 - `always` 会增加费用和发送延迟，建议先用 `probability=0.2~0.3`。
 - 只影响主动汇报，`/journey` 查询命令不加图。
 
@@ -593,7 +599,7 @@ user 内容块，不修改 `system_prompt`、不写入会话历史，避免系�
 | `event_target` | 空 | 主动消息目标会话；`target` 模式下也是唯一允许使用的会话 |
 | `access_scope` | `all` | `all` 所有会话；`target` 仅 `event_target` |
 | `debounce_seconds` | 60 | 路上事件合并窗口（壳层发送频率；和 `beat_gap` 是两回事） |
-| `report_image_mode` | `off` | `off` / `always` / `probability`；**不必开自拍**（开着出自拍，关着出空镜） |
+| `report_image_mode` | `off` | `off` / `always` / `probability`；**不必开自拍**（开着出自拍，关着出空镜）。配图失败会在汇报末尾补一句原因 |
 | `report_image_probability` | 0.3 | 汇报配图概率 |
 | `admin_only_controls` | 开 | 出发/点头/拍照/同步/更新仅管理员 |
 | `allow_reset` | 开 | 允许 `/journey_reset`（始终仅管理员） |
@@ -690,6 +696,11 @@ user 内容块，不修改 `system_prompt`、不写入会话历史，避免系�
   或者走中转站。错误文本里已经带这句提示。
 - **照片没拍**：配 `image_api`/`image_key`/`image_model`；失败原因会回在 `/journey_photo`。
   用 ComfyUI 时先核对 `image_protocol=comfyui` + `image_workflow` —— 协议选错**不报错**，只是一直拍不出来。
+- **汇报只有文字、没有图**：现在失败会在文字末尾补一句 `（本来想配一张…，生图没成功：原因）`。
+  看到 `HTTP 400 …images[].image_url is required` → 那家中转的编辑接口不认当前形状，
+  换模型名或走 `extra_config` 钉形状；`Argument not supported: size` → 选到 `grok` 形状
+  就不会再发 `size`；`HTTP 502` → 中转站自己上游的问题，重试或换模型。
+  这句尾巴只在真的试过并失败时出现，`report_image_mode=off` 或概率没抽中时不会有。
 - **照片永远是同一处风景**：那是默认题材 `ground`。在对话里说「拍晚饭/拍街景/拍特写」（模型会选
   `subject`），或直接 `/journey_photo 晚饭`。
 - **新指令回「需要上游源码 ≥x.y.z」**：壳是新的、`raw/` 还是旧基线 —— 按回复里的指引升级上游

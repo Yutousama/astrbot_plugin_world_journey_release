@@ -491,10 +491,14 @@ class SidecarBridge:
             configured = 0.0
         return max(150.0, configured + 60.0)
 
-    async def reportImage(self, text: str) -> bytes | None:
-        """主动汇报配图：让 sidecar 用自拍配置生成一张图；失败返回 None（只发文字）。
+    async def reportImage(self, text: str) -> tuple[bytes | None, str]:
+        """主动汇报配图：让 sidecar 生成一张图，返回 `(字节, 失败原因)`。
 
         不走上游的 `journey.photo` 事件，也不动相册；超时和 `/api/photo` 一样放宽。
+
+        为什么把原因也带回来：配图失败时聊天里只发文字，用户看不见任何异常 ——
+        而失败最常见的原因（形状不对、`size` 不被接受、密钥没权限、超时）全在
+        sidecar 那句错误里。调用方决定要不要在汇报末尾提一句，至少能提得准。
         """
         try:
             data = await self._request(
@@ -511,9 +515,10 @@ class SidecarBridge:
             raise BridgeError("等配图超过 150s；接口可能还在生成，稍后再试") from exc
         image = data.get("image") if isinstance(data, dict) else None
         if not isinstance(image, str) or not image:
-            return None
+            reason = data.get("reason") if isinstance(data, dict) else ""
+            return None, str(reason or "生图接口没返回图片")
         try:
-            return base64.b64decode(image)
+            return base64.b64decode(image), ""
         except (ValueError, binascii.Error) as exc:
             raise BridgeError("汇报配图返回的 base64 解不开") from exc
 

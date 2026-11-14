@@ -522,8 +522,8 @@ class WorldJourneyPlugin(Star):
         )
         self.pump.start()
 
-    async def _maybe_report_image(self, event: dict[str, Any]) -> bytes | None:
-        """主动汇报的配图。
+    async def _maybe_report_image(self, event: dict[str, Any]) -> tuple[bytes | None, str]:
+        """主动汇报的配图，返回 `(图片字节, 失败时要补的那句小尾巴)`。
 
         提示词由 sidecar 用**和 /journey_photo 同一套**场景描述生成（含「画面风格」），
         这里只决定要不要配、以及概率。`journey.photo` 事件本身已经带照片，不再叠一张。
@@ -531,24 +531,54 @@ class WorldJourneyPlugin(Star):
         **配图不要求开自拍**：开着 `selfie_enabled` 出带她的自拍，关着出她眼前的景（空镜）。
         以前关着自拍就完全不配图，于是「不想每句话都塞一张自拍、但想配一张风景」做不到；
         现在这一档由 `report_image_mode` 自己决定，成本差异写在配置说明里。
+
+        小尾巴只在**真的试过了且失败**时给（`off`、概率没抽中、事件自带照片都是空串）。
+        为什么要这句：配图失败以前只是日志里一行 warning，聊天里她照常说话 ——
+        看起来像「今天不想发图」，实际是接口回了 400。把 sidecar 的原因压缩成一小句带上，
+        用户不翻日志也知道下一步该改哪个配置。
         """
         if str(event.get("type") or "") == "journey.photo":
-            return None
+            return None, ""
         mode = str(self.cfg.get("report_image_mode") or "off").lower()
         if mode == "off":
-            return None
+            return None, ""
         if mode == "probability":
             try:
                 probability = max(0.0, min(1.0, float(self.cfg.get("report_image_probability", 0.3))))
             except (TypeError, ValueError):
                 probability = 0.3
             if random.random() >= probability:
-                return None
+                return None, ""
+        lead = "本来想配一张自拍" if self.cfg.get("selfie_enabled") else "本来想配一张现场的图"
         try:
-            return await self.bridge.reportImage(str(event.get("text") or ""))
+            image, reason = await self.bridge.reportImage(str(event.get("text") or ""))
         except Exception as exc:
             logger.warning("[world-journey] 汇报配图异常：%s", exc)
-            return None
+            return None, f"（{lead}，生图没成功：{self._compact_image_reason(str(exc))}）"
+        if image:
+            return image, ""
+        return None, f"（{lead}，生图没成功：{self._compact_image_reason(reason)}）"
+
+    @staticmethod
+    def _compact_image_reason(reason: str) -> str:
+        """把 sidecar 那句错误压成能塞进聊天的一小段。
+
+        原文常长这样：`自拍接口 HTTP 400：{"error":{"message":"images[].image_url is
+        required",...}}` —— 直接贴进聊天就是一坨 JSON。所以优先取 `message`，其次只留
+        `HTTP <码>`，都没有就清掉括号引号后截 60 字。
+        """
+        text = str(reason or "").strip()
+        if not text:
+            return "接口没返回图片"
+        message = re.search(r'"message"\s*:\s*"([^"]{1,200})"', text)
+        status = re.search(r"HTTP\s+(\d{3})", text)
+        if message:
+            core = message.group(1).strip()
+            return f"HTTP {status.group(1)}：{core}" if status else core
+        if status:
+            return f"HTTP {status.group(1)}"
+        cleaned = re.sub(r"[{}\"\[\]]", "", text).strip()
+        return cleaned[:60] + ("…" if len(cleaned) > 60 else "")
 
     # ---------------- 自动日记 ----------------
     def _diary_dirs(self, snap: dict[str, Any] | None = None) -> list[Path]:

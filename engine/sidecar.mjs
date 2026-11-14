@@ -1467,6 +1467,14 @@ var RawBridge = class {
   uninstallSelfie = null;
   /** 装代理之前的 fetch；主动汇报自己发请求时用它，避免被自己的代理再拦一次。 */
   proxyFetch = globalThis.fetch;
+  /**
+   * 上一次汇报配图失败的原因（成功时清空）。
+   *
+   * 为什么留着：配图失败只发文字，用户看不见任何异常 —— 而失败的常见原因
+   * （形状不对、`size` 不被接受、密钥没权限、超时）全在这句话里。
+   * `/api/report-image` 把它一起回给 Python，聊天里就能带一句小提示。
+   */
+  lastReportImageError = "";
   constructor(opts) {
     this.opts = opts;
     this.dataDir = opts.dataDir;
@@ -1959,11 +1967,7 @@ var RawBridge = class {
     try {
       const clock = await this.localClock();
       const selfie = this.selfieOptions();
-      if (selfie) {
-        const image2 = await generateSelfieBytes(prompt, selfie, this.proxyFetch, this.log, clock ?? void 0);
-        return image2.bytes;
-      }
-      const image = await generateSceneImageBytes(prompt, {
+      const image = selfie ? await generateSelfieBytes(prompt, selfie, this.proxyFetch, this.log, clock ?? void 0) : await generateSceneImageBytes(prompt, {
         api,
         key: stringOf2(cfg.selfieKey) || stringOf2(cfg.imageKey),
         model: this.imageModels(),
@@ -1977,9 +1981,12 @@ var RawBridge = class {
         timeoutMs: selfieTimeoutMs(Number(cfg.imageTimeoutSec) || 0),
         scene: this.sceneOptions()
       }, this.proxyFetch, this.log, clock ?? void 0);
+      this.lastReportImageError = "";
       return image.bytes;
     } catch (e) {
-      this.log.warn(`\u6C47\u62A5\u914D\u56FE\u5931\u8D25\uFF1A${e instanceof Error ? e.message : String(e)}`);
+      const why = e instanceof Error ? e.message : String(e);
+      this.lastReportImageError = why;
+      this.log.warn(`\u6C47\u62A5\u914D\u56FE\u5931\u8D25\uFF1A${why}`);
       return null;
     }
   }
@@ -2306,7 +2313,8 @@ async function handle(req, res, opts) {
     const bytes = await opts.bridge.reportImage(scene);
     json(res, 200, {
       ok: Boolean(bytes),
-      image: bytes ? Buffer.from(bytes).toString("base64") : null
+      image: bytes ? Buffer.from(bytes).toString("base64") : null,
+      reason: bytes ? "" : opts.bridge.lastReportImageError || "\u751F\u56FE\u6CA1\u6210\u529F"
     });
     return;
   }

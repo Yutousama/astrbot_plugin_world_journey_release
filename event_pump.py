@@ -28,7 +28,7 @@ class EventPump:
         debounce_seconds: int,
         target: str,
         fallback_umo: Callable[[], str],
-        image_factory: Callable[[dict[str, Any]], Awaitable[bytes | None]] | None = None,
+        image_factory: Callable[[dict[str, Any]], Awaitable[tuple[bytes | None, str]]] | None = None,
     ) -> None:
         self.bridge = bridge
         self.state = state
@@ -147,15 +147,21 @@ class EventPump:
             return
 
         photo_bytes: bytes | None = None
+        photo_note = ""
         photo = event.get("photo")
         if isinstance(photo, dict) and photo.get("file"):
             with contextlib.suppress(Exception):
                 photo_bytes = await self.bridge.media(str(photo["file"]))
         if photo_bytes is None and self.image_factory is not None:
             try:
-                photo_bytes = await self.image_factory(event)
+                photo_bytes, photo_note = await self.image_factory(event)
             except Exception as exc:
+                photo_note = "（配图没生成，先发文字）"
                 self.log.warning("[world-journey] 汇报配图失败（seq=%s）：%s", event.get("seq"), exc)
+        # 配图失败时在小尾巴里说清楚为什么没图 —— 静默只发文字，看起来像「她今天不想发图」，
+        # 而不是「生图接口出错了」。措辞由 image_factory 决定（自拍/空镜的说法不同）。
+        if photo_bytes is None and photo_note:
+            text = f"{text}\n{photo_note}"
         for attempt in range(3):
             try:
                 await self.deliver(target, text, photo_bytes)
