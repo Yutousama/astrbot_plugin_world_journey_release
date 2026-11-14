@@ -109,6 +109,10 @@ class SidecarBridge:
                 "--config", str(self.config_path),
                 "--prompt", str(PROMPT_FILE),
                 "--port", str(int(self.config.get("sidecar_port", 0) or 0)),
+                # 她在碰面池里的名字（上游 botName）。留空由 sidecar 回退默认名；
+                # 改名要重启 sidecar（上游只在构造时读一次），/journey_update 那类
+                # 重启路径会带上新的名字。
+                "--bot-name", str(self.config.get("pet_name") or ""),
                 "--require-heartbeat",
             ]
             if bool(self.config.get("offline", False)):

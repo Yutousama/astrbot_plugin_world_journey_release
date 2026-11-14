@@ -1647,6 +1647,8 @@ class WorldJourneyPlugin(Star):
             health = await self.bridge.health()
             lines.insert(1, f"上游版本：{health.get('upstreamVersion')}")
             lines.insert(2, f"sidecar 版本：{health.get('version')}")
+            # 她在碰面池里对外的名字：撞名（多个实例都叫这个）时先看这一行。
+            lines.insert(3, f"碰面池名字：{health.get('botName') or '（没读到）'}")
         raw_version = read_pkg_version(RAW_DIR / "package.json")
         recorded = self._load_upstream_state()["newestVersion"]
         if raw_version:

@@ -1433,6 +1433,13 @@ function text(value) {
 
 // adapter/bridge.ts
 var BRIDGE_VERSION = true ? "1.0.9" : "dev";
+var DEFAULT_BOT_NAME = "AstrBot\u5927\u80A5\u9C7C";
+var PET_NAME_LIMIT = 24;
+var INVISIBLE = /[\u00AD\u200B-\u200F\u2060\uFEFF]/g;
+function normalizeBotName(raw) {
+  const cleaned = String(raw ?? "").replace(INVISIBLE, "").replace(/[\u0000-\u001f\u007f]+/g, " ").replace(/\s+/g, " ").trim().slice(0, PET_NAME_LIMIT);
+  return cleaned || DEFAULT_BOT_NAME;
+}
 function readLocalNowPlaying(dataDir) {
   try {
     const path = join9(dataDir, "nowplaying.json");
@@ -1458,6 +1465,14 @@ var RawBridge = class {
   events;
   media;
   log;
+  /**
+   * 她在碰面池里的名字，别人看到的就是这个。
+   *
+   * 构造期定死：上游在 `create()` 时读一次存进 `opts.botName`，**改名要重启 sidecar**
+   * （`raw/CHANGELOG.md` 里那条「改名需重启 Coopani，属设计」）。插件改配置后重启
+   * sidecar 即可，不必重启 AstrBot。
+   */
+  botName;
   opts;
   raw = null;
   world = null;
@@ -1492,6 +1507,7 @@ var RawBridge = class {
       ...opts.onEvent ? { onEvent: opts.onEvent } : {}
     });
     this.log = opts.log ?? this.host.log;
+    this.botName = normalizeBotName(opts.botName);
   }
   async start() {
     const raw = await loadRaw(this.rawDir);
@@ -1503,10 +1519,11 @@ var RawBridge = class {
     this.cfg = loaded.cfg;
     this.watcher = new ConfigWatcher(this.configPath, defaults);
     for (const note of loaded.notes) this.log.warn(note);
+    this.log.info(`\u78B0\u9762\u6C60\u91CC\u7684\u540D\u5B57\uFF1A${this.botName}`);
     this.world = new raw.JourneyWorld({
       cfg: loaded.cfg,
       dataDir: this.dataDir,
-      botName: "astrbot",
+      botName: this.botName,
       ...this.opts.now ? { now: this.opts.now } : {},
       nowPlaying: this.opts.nowPlaying ?? (() => readLocalNowPlaying(this.dataDir))
     });
@@ -1655,6 +1672,8 @@ var RawBridge = class {
       upstreamVersion: this.upstreamVersion,
       eventLogId: this.events.eventLogId,
       lastSeq: this.events.lastSeq,
+      // 诊断用：碰面池里她对外叫什么。撞名（多个 AstrBot 实例同名）时先看这一行。
+      botName: this.botName,
       capabilities: this.capabilities()
     };
   }
@@ -2378,6 +2397,13 @@ var OPTIONS = {
   data: { type: "string" },
   config: { type: "string" },
   prompt: { type: "string" },
+  /**
+   * 她在碰面池里的名字（= 上游 `botName`，别人看到的宠物名）。
+   *
+   * 由插件的「她的名字」配置项传进来；不传就用 `DEFAULT_BOT_NAME`。
+   * 名字在构造时读一次，改完要重启 sidecar 才生效。
+   */
+  "bot-name": { type: "string" },
   port: { type: "string" },
   token: { type: "string" },
   offline: { type: "boolean" },
@@ -2404,7 +2430,8 @@ async function main() {
   const common = {
     dataDir,
     ...values.config ? { configPath: resolve(values.config) } : {},
-    ...values.prompt ? { promptPath: resolve(values.prompt) } : {}
+    ...values.prompt ? { promptPath: resolve(values.prompt) } : {},
+    ...typeof values["bot-name"] === "string" ? { botName: values["bot-name"] } : {}
   };
   switch (cmd) {
     case "serve":
@@ -2544,7 +2571,7 @@ function printHelp() {
     "  sim     \u865A\u62DF\u65F6\u949F\u6A21\u62DF\uFF08\u9ED8\u8BA4 7 \u5929\u300124x\u3001seed 1\uFF09",
     "  check   \u6253\u5370\u4E0A\u6E38\u7248\u672C",
     "",
-    "\u901A\u7528\uFF1A--data <dir> --config <file> --prompt <file> --offline --verbose",
+    "\u901A\u7528\uFF1A--data <dir> --config <file> --prompt <file> --bot-name <\u540D\u5B57> --offline --verbose",
     "serve\uFF1A--port 0 --token <token> --require-heartbeat",
     "sim\uFF1A--days --speed --seed --step --from --home --reset",
     "prompt\uFF1A--out <file>"
