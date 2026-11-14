@@ -492,6 +492,128 @@ function buildPrompt(vars, promptPath) {
 // adapter/selfie.ts
 import { readFile } from "node:fs/promises";
 import { extname as extname2 } from "node:path";
+var SHAPES = ["grok", "openai", "relay", "generation", "wan"];
+var MODEL_SHAPES = [
+  [/grok|imagine/i, "grok"],
+  [/^(dall-?e|gpt-image|chatgpt-image)/i, "openai"]
+];
+function modelShapeHint(model) {
+  const name = (model ?? "").trim();
+  if (!name) return "";
+  for (const [pattern, shape] of MODEL_SHAPES) {
+    if (pattern.test(name)) return shape;
+  }
+  return "";
+}
+function firstModel(value) {
+  if (typeof value === "string") return value.trim();
+  if (Array.isArray(value)) return String(value[0] ?? "").trim();
+  return "";
+}
+function resolveImageShape(input) {
+  const imageField = (input.imageField ?? "").trim() || "image_url";
+  const found = (shape, source) => ({
+    shape,
+    imageField,
+    source,
+    guessed: source !== "panel" && source !== "legacy"
+  });
+  const explicit = (input.shape ?? "").trim().toLowerCase();
+  if (explicit && explicit !== "auto" && SHAPES.includes(explicit)) {
+    return found(explicit, "panel");
+  }
+  const legacy = (input.mode ?? "").trim().toLowerCase();
+  if (legacy === "native") return found("wan", "legacy");
+  if (legacy === "generation") return found("generation", "legacy");
+  if (legacy === "edit") return found(input.editJson === true ? "relay" : "openai", "legacy");
+  const model = firstModel(input.model) || firstModel(input.models);
+  const hint = modelShapeHint(model);
+  if (hint) return found(hint, "model");
+  const host = hostOf(input.api ?? "");
+  if (/(^|\.)x\.ai$/i.test(host)) return found("grok", "host");
+  if (/dashscope|aliyuncs|bailian/i.test(host)) return found("wan", "host");
+  return found("openai", "default");
+}
+function describeShape(shape, model) {
+  switch (shape.source) {
+    case "panel":
+      return `${shape.shape}\uFF08\u9762\u677F\u9009\u7684\uFF09`;
+    case "legacy":
+      return `${shape.shape}\uFF08\u7531\u65E7\u7684\u81EA\u62CD\u5B57\u6BB5\u6298\u51FA\u6765\uFF09`;
+    case "model":
+      return `${shape.shape}\uFF08\u6309\u6A21\u578B\u540D${model ? ` ${model}` : ""}\u8BA4\u51FA\uFF09`;
+    case "host":
+      return `${shape.shape}\uFF08\u6309\u63A5\u53E3\u5730\u5740\u8BA4\u51FA\uFF09`;
+    default:
+      return `${shape.shape}\uFF08\u9ED8\u8BA4\uFF09`;
+  }
+}
+function shapeIsAuto(value) {
+  const raw = (value ?? "").trim().toLowerCase();
+  return !raw || raw === "auto" || !SHAPES.includes(raw);
+}
+function hostOf(api) {
+  try {
+    return new URL(api).hostname.toLowerCase();
+  } catch {
+    return "";
+  }
+}
+var ASPECTS = [
+  ["1:1", 1],
+  ["3:4", 0.75],
+  ["4:3", 4 / 3],
+  ["9:16", 9 / 16],
+  ["16:9", 16 / 9],
+  ["2:3", 2 / 3],
+  ["3:2", 1.5],
+  ["9:19.5", 9 / 19.5],
+  ["19.5:9", 19.5 / 9],
+  ["9:20", 0.45],
+  ["20:9", 20 / 9],
+  ["1:2", 0.5],
+  ["2:1", 2],
+  ["21:9", 21 / 9],
+  ["5:2", 2.5]
+];
+function grokSizeOf(size) {
+  const value = (size ?? "").trim().toLowerCase().replace("\xD7", "x");
+  if (!value) return {};
+  const kilo = /^(\d+(?:\.\d+)?)k$/.exec(value);
+  if (kilo) {
+    const side = Number(kilo[1]);
+    return { resolution: side >= 2 ? "2k" : side >= 1.5 ? "1.5k" : "1k" };
+  }
+  const parts = /^(\d+(?:\.\d+)?)[x:]([a-z0-9.]+)$/.exec(value);
+  if (!parts) return {};
+  const a = Number(parts[1]);
+  const b = Number(parts[2]);
+  if (!(a > 0 && b > 0)) return {};
+  const aspectRatio = nearestAspect(a / b);
+  if (value.includes(":")) return { aspectRatio };
+  const long = Math.max(a, b);
+  const resolution = long >= 1792 ? "2k" : long >= 1152 ? "1.5k" : void 0;
+  return resolution ? { aspectRatio, resolution } : { aspectRatio };
+}
+function nearestAspect(ratio) {
+  let best = ASPECTS[0][0];
+  let bestDiff = Number.POSITIVE_INFINITY;
+  for (const [name, value] of ASPECTS) {
+    const diff = Math.abs(value - ratio);
+    if (diff < bestDiff) {
+      bestDiff = diff;
+      best = name;
+    }
+  }
+  return best;
+}
+function isWxH(size) {
+  return /^\d{2,5}[x\u00d7]\d{2,5}$/i.test((size ?? "").trim());
+}
+function selfieTimeoutMs(seconds) {
+  const sec = Number(seconds);
+  return Number.isFinite(sec) && sec > 0 ? Math.round(sec * 1e3) : 12e4;
+}
 var DEFAULT_PROMPT = [
   "\u4E00\u5F20\u81EA\u62CD\u7167\u7247\uFF1A{subject}\u5728\u753B\u9762\u91CC\uFF0C\u624B\u673A\u524D\u7F6E\u955C\u5934\u8FD1\u8DDD\u79BB\u81EA\u62CD\uFF0C\u8138\u548C\u4E0A\u534A\u8EAB\u6E05\u6670\uFF0C\u773C\u775B\u770B\u7740\u955C\u5934\uFF0C\u8868\u60C5\u81EA\u7136\u3002",
   "\u753B\u98CE\uFF1A{style}",
@@ -505,6 +627,13 @@ var DEFAULT_SCENE_PROMPT = [
   "{scene}",
   "\u65F6\u95F4\uFF1A{time}\uFF08{clock}\uFF09\u3002",
   "\u753B\u9762\u91CC\u6CA1\u6709\u4EBA\u7269\uFF0C\u6CA1\u6709\u6587\u5B57\uFF0C\u6CA1\u6709\u6C34\u5370\uFF0C\u6CA1\u6709\u8FB9\u6846\u3002"
+].join("\n");
+var DEFAULT_GROK_PROMPT = [
+  "\u628A{subject}\u653E\u8FDB\u8FD9\u4E2A\u573A\u666F\uFF1A{scene}\u3002\u6539\u6210\u624B\u673A\u524D\u7F6E\u955C\u5934\u7684\u8FD1\u8DDD\u79BB\u81EA\u62CD\uFF0C\u8138\u548C\u4E0A\u534A\u8EAB\u6E05\u6670\uFF0C\u773C\u775B\u770B\u7740\u955C\u5934\uFF0C\u8868\u60C5\u81EA\u7136\u3002",
+  "\u4FDD\u6301\u53C2\u8003\u56FE\u4E2D{subject}\u7684\u4E94\u5B98\u3001\u8138\u578B\u3001\u53D1\u578B\u3001\u80A4\u8272\u3001\u5E74\u9F84\u548C\u6C14\u8D28\u5B8C\u5168\u4E00\u81F4\uFF0C\u662F\u540C\u4E00\u4E2A\u4EBA\uFF1B\u53EA\u91CD\u753B\u80CC\u666F\u548C\u59FF\u6001\uFF0C\u4E0D\u8981\u6CBF\u7528\u53C2\u8003\u56FE\u91CC\u7684\u8863\u670D\u4E0E\u573A\u666F\u3002",
+  "\u753B\u98CE\uFF1A{style}",
+  "\u65F6\u95F4\uFF1A{time}\uFF08\u5F53\u5730 {clock}\uFF09\uFF0C\u5149\u7EBF\u6309\u8FD9\u4E2A\u65F6\u6BB5\u6765\u3002",
+  "\u753B\u9762\u91CC\u53EA\u6709{subject}\u4E00\u4E2A\u4EBA\u3002"
 ].join("\n");
 var EMPTY_STYLE_LINE = /^[^：:\n]*：\s*$/;
 function normalizeStyle(style) {
@@ -591,6 +720,21 @@ function renderImagePrompt(original, opts, clock) {
   return prompt.trim();
 }
 var DEFAULT_SCENE_TEMPLATE = DEFAULT_SCENE_PROMPT;
+var DEFAULT_GROK_TEMPLATE = DEFAULT_GROK_PROMPT;
+var LEGACY_SELFIE_TEMPLATE = [
+  "\u4E00\u5F20\u81EA\u62CD\u7167\u7247\uFF1A{subject}\u5728\u753B\u9762\u91CC\uFF0C\u624B\u673A\u524D\u7F6E\u955C\u5934\u8FD1\u8DDD\u79BB\u81EA\u62CD\uFF0C\u8138\u548C\u4E0A\u534A\u8EAB\u6E05\u6670\uFF0C\u773C\u775B\u770B\u7740\u955C\u5934\uFF0C\u8868\u60C5\u81EA\u7136\u3002",
+  "\u65F6\u95F4\uFF1A{time}\uFF08{clock}\uFF09\u3002",
+  "\u80CC\u666F\uFF1A{scene}",
+  "\u53C2\u8003\u56FE\u662F{subject}\u7684\u957F\u76F8\u53C2\u8003\uFF1A\u4FDD\u6301\u4E94\u5B98\u3001\u8138\u578B\u3001\u53D1\u578B\u3001\u80A4\u8272\u3001\u5E74\u9F84\u548C\u6C14\u8D28\u4E00\u81F4\uFF1B\u4E0D\u8981\u6362\u8138\uFF0C\u4E0D\u8981\u53D8\u6210\u964C\u751F\u4EBA\uFF0C\u4E0D\u8981\u7167\u642C\u53C2\u8003\u56FE\u7684\u80CC\u666F\u548C\u8863\u670D\u3002",
+  "\u771F\u5B9E\u624B\u673A\u81EA\u62CD\u8D28\u611F\uFF0C\u81EA\u7136\u5149\uFF0C\u8F7B\u5FAE\u624B\u6301\u611F\uFF1B\u753B\u9762\u91CC\u53EA\u6709{subject}\u4E00\u4E2A\u4EBA\uFF0C\u6CA1\u6709\u6587\u5B57\u3001\u6C34\u5370\u3001\u8FB9\u6846\u3002"
+].join("\n");
+function isBuiltInTemplate(value) {
+  const text3 = (value ?? "").trim();
+  if (!text3) return true;
+  return [DEFAULT_PROMPT, DEFAULT_GROK_PROMPT, LEGACY_SELFIE_TEMPLATE].some(
+    (template) => template.trim() === text3
+  );
+}
 function escapePattern(value) {
   return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
@@ -600,7 +744,16 @@ function installPhotoProxy(opts, log, fetchImpl = globalThis.fetch) {
   const scene = opts.scene && opts.scene.enabled === true && opts.scene.promptTemplate.trim() ? opts.scene : null;
   const compat = opts.compat ?? {};
   const compatActive = compat.noResponseFormat === true || compat.noSize === true;
-  if (!selfie && !scene && models.length < 2 && !compatActive) return { uninstall: () => {
+  const sceneInput = opts.shape ?? {};
+  const shapeFor = (input, model) => resolveImageShape(shapeIsAuto(input.shape) ? { ...input, model } : input);
+  const sceneShapes = models.length ? models.map((model) => shapeFor(sceneInput, model)) : [shapeFor(sceneInput, "")];
+  const selfieShapes = selfie ? (modelListOf(selfie.model).length ? modelListOf(selfie.model) : [""]).map((model) => shapeFor(selfie, model)) : [];
+  const referenceCap = selfie ? Math.max(
+    shapeIsAuto(selfie.shape) ? MAX_GROK_REFERENCES : 1,
+    ...selfieShapes.map((s) => referenceLimit(s.shape))
+  ) : 1;
+  const shapeActive = sceneShapes.some((s) => s.shape === "grok");
+  if (!selfie && !scene && models.length < 2 && !compatActive && !shapeActive) return { uninstall: () => {
   }, fetch: fetchImpl };
   if (selfie && selfie.references.length === 0) {
     log.warn("\u81EA\u62CD\u5DF2\u5F00\u542F\uFF0C\u4F46\u6CA1\u6709\u53C2\u8003\u56FE\uFF1B\u7167\u7247\u4F1A\u5931\u8D25\u800C\u4E0D\u662F\u9000\u56DE\u7A7A\u955C\u3002\u8BF7\u5728\u63D2\u4EF6\u914D\u7F6E\u91CC\u4E0A\u4F20 selfie_reference\u3002");
@@ -615,12 +768,12 @@ function installPhotoProxy(opts, log, fetchImpl = globalThis.fetch) {
     const selfieModels = selfie ? modelListOf(selfie.model) : [];
     const fallbackModel = stringOf(body.model).trim() || "gpt-image-1";
     const candidates = selfie ? selfieModels.length ? selfieModels : [fallbackModel] : models.length ? models : [fallbackModel];
-    let reference = null;
+    let references = [];
     let clock;
     if (selfie || scene) {
       if (selfie) {
         try {
-          reference = await loadSelfieReference(selfie, original);
+          references = await loadSelfieReferences(selfie, referenceCap, original);
         } catch (e) {
           const message2 = errText(e);
           log.warn(`\u81EA\u62CD\u751F\u56FE\u5931\u8D25\uFF1A${message2}`);
@@ -643,10 +796,22 @@ function installPhotoProxy(opts, log, fetchImpl = globalThis.fetch) {
     for (const model of candidates) {
       try {
         if (selfie) {
-          const result = await generateSelfieWithModel(selfie, model, body, prompt, original, log, reference, clock);
+          const attempt = shapeFor(selfie, model);
+          const result = await generateSelfieWithModel(
+            selfie,
+            attempt,
+            model,
+            body,
+            prompt,
+            original,
+            log,
+            references.slice(0, referenceLimit(attempt.shape)),
+            clock
+          );
           return jsonResponse({ data: [result] });
         }
         const outgoing = scene ? { ...body, prompt: scenePrompt } : { ...body };
+        if (shapeFor(sceneInput, model).shape === "grok") applyGrokShape(outgoing, (opts.quality ?? "").trim());
         applyCompat(outgoing, compat);
         const res = await replayWithModel(
           original,
@@ -659,9 +824,11 @@ function installPhotoProxy(opts, log, fetchImpl = globalThis.fetch) {
         const detail = await peekError(res);
         if (shouldKeepResponse(res.status, detail)) return res;
         failures.push(`${model}\uFF1AHTTP ${res.status}${detail ? `\uFF1A${detail}` : ""}`);
+        log.warn(`\u751F\u56FE\u6A21\u578B ${model} \u5931\u8D25\uFF1AHTTP ${res.status}${detail ? `\uFF1A${detail}` : ""}`);
       } catch (e) {
         const why = errText(e);
         failures.push(`${model}\uFF1A${why}`);
+        if (selfie) log.warn(`\u81EA\u62CD\u6A21\u578B ${model} \u5931\u8D25\uFF1A${why}`);
         if (!selfie) throw e;
       }
     }
@@ -680,14 +847,31 @@ function installPhotoProxy(opts, log, fetchImpl = globalThis.fetch) {
 async function generateSelfieBytes(prompt, opts, fetchImpl = globalThis.fetch, log = { info: () => {
 }, warn: () => {
 } }, clock) {
-  const reference = await loadSelfieReference(opts, fetchImpl);
   const models = modelListOf(opts.model);
   const candidates = models.length ? models : ["gpt-image-1"];
+  const shapeForModel = (model) => resolveImageShape(shapeIsAuto(opts.shape) ? { ...opts, model } : opts);
+  const references = await loadSelfieReferences(
+    opts,
+    Math.max(...candidates.map((m) => referenceLimit(shapeForModel(m).shape))),
+    fetchImpl
+  );
+  const timeoutMs = opts.timeoutMs ?? 12e4;
   const failures = [];
   let result = null;
   for (const model of candidates) {
     try {
-      result = await generateSelfieWithModel(opts, model, {}, prompt, fetchImpl, log, reference, clock);
+      const attempt = shapeForModel(model);
+      result = await generateSelfieWithModel(
+        opts,
+        attempt,
+        model,
+        {},
+        prompt,
+        fetchImpl,
+        log,
+        references.slice(0, referenceLimit(attempt.shape)),
+        clock
+      );
       break;
     } catch (e) {
       const why = errText(e);
@@ -698,42 +882,155 @@ async function generateSelfieBytes(prompt, opts, fetchImpl = globalThis.fetch, l
   if (!result) {
     throw new Error(candidates.length > 1 ? `\u81EA\u62CD\u6240\u6709\u6A21\u578B\u90FD\u5931\u8D25\u4E86\uFF08${failures.join("\uFF1B")}\uFF09` : failures[0] ?? "\u81EA\u62CD\u5931\u8D25");
   }
+  return await imageBytesOf(result, fetchImpl, timeoutMs);
+}
+async function imageBytesOf(result, fetchImpl, timeoutMs) {
   if (result.b64_json) {
     const bytes = new Uint8Array(Buffer.from(result.b64_json, "base64"));
     const mime = sniffImage(bytes);
-    if (!mime) throw new Error("\u81EA\u62CD b64 \u89E3\u51FA\u6765\u4E0D\u662F\u56FE\u7247");
+    if (!mime) throw new Error("\u751F\u56FE\u8FD4\u56DE\u7684 b64 \u89E3\u51FA\u6765\u4E0D\u662F\u56FE\u7247");
     return { bytes, mime };
   }
   if (result.url) {
-    const res = await fetchImpl(result.url, { signal: AbortSignal.timeout(12e4) });
-    if (!res.ok) throw new Error(`\u4E0B\u8F7D\u81EA\u62CD\u56FE HTTP ${res.status}`);
+    const res = await fetchImpl(result.url, { signal: AbortSignal.timeout(timeoutMs) });
+    if (!res.ok) throw new Error(`\u4E0B\u8F7D\u751F\u6210\u56FE HTTP ${res.status}`);
     const bytes = new Uint8Array(await res.arrayBuffer());
     const mime = sniffImage(bytes) ?? res.headers.get("content-type")?.split(";")[0]?.trim() ?? "image/png";
     return { bytes, mime };
   }
-  throw new Error("\u81EA\u62CD\u63A5\u53E3\u6CA1\u6709\u8FD4\u56DE\u56FE\u7247");
+  throw new Error("\u751F\u56FE\u63A5\u53E3\u6CA1\u6709\u8FD4\u56DE\u56FE\u7247");
 }
-async function generateSelfieWithModel(opts, model, upstreamBody, originalPrompt, fetchImpl, log, reference, clock) {
+async function generateSceneImageBytes(originalPrompt, opts, fetchImpl = globalThis.fetch, log = { info: () => {
+}, warn: () => {
+} }, clock) {
+  const api = opts.api.trim().replace(/\/+$/, "");
+  if (!api) throw new Error("\u751F\u56FE\u63A5\u53E3\u6CA1\u586B\uFF08image_api\uFF09");
+  const models = modelListOf(opts.model);
+  const candidates = models.length ? models : ["gpt-image-1"];
+  const shapeInput = opts.shape ?? { api };
+  const timeoutMs = opts.timeoutMs ?? 12e4;
+  const scene = opts.scene && opts.scene.enabled === true && opts.scene.promptTemplate.trim() ? opts.scene : null;
+  const prompt = scene ? renderImagePrompt(originalPrompt, {
+    subject: scene.subject ?? "",
+    promptTemplate: scene.promptTemplate,
+    style: scene.style
+  }, clock) : originalPrompt;
+  const headers = { "content-type": "application/json" };
+  if (opts.key.trim()) headers.authorization = `Bearer ${opts.key.trim()}`;
+  const failures = [];
+  let image = null;
+  for (const model of candidates) {
+    const shape = resolveImageShape(shapeIsAuto(shapeInput.shape) ? { ...shapeInput, model } : shapeInput);
+    const payload = { model, prompt, n: 1 };
+    const size = (opts.size ?? "").trim();
+    if (shape.shape === "grok") {
+      attachGrokSize(payload, size, false, (opts.quality ?? "").trim());
+    } else if (size) {
+      if (isWxH(size)) {
+        if (opts.compat?.noSize !== true) payload.size = size;
+      } else {
+        log.warn(`\u5C3A\u5BF8\u300C${size}\u300D\u662F\u6BD4\u4F8B/\u5206\u8FA8\u7387\u5199\u6CD5\uFF0C\u53EA\u6709 grok \u5F62\u72B6\u8BA4\uFF1B\u8FD9\u6B21\u4E0D\u5E26 size\u3002`);
+      }
+    }
+    if (opts.compat?.noResponseFormat !== true) payload.response_format = "b64_json";
+    logPrompt(log, `scene-report-${shape.shape}`, prompt);
+    try {
+      const res = await postJson(`${api}/images/generations`, headers, payload, fetchImpl, timeoutMs);
+      if (!res.ok) {
+        const detail = (await res.text()).slice(0, 500);
+        throw new Error(`\u751F\u56FE\u63A5\u53E3 HTTP ${res.status}${detail ? `\uFF1A${detail}` : ""}`);
+      }
+      image = parseImagePayload(await readJson(res, log));
+      break;
+    } catch (e) {
+      const why = errText(e);
+      failures.push(`${model}\uFF1A${why}`);
+      log.warn(`\u751F\u56FE\u6A21\u578B ${model} \u5931\u8D25\uFF1A${why}`);
+    }
+  }
+  if (!image) {
+    throw new Error(candidates.length > 1 ? `\u6240\u6709\u751F\u56FE\u6A21\u578B\u90FD\u5931\u8D25\u4E86\uFF08${failures.join("\uFF1B")}\uFF09` : failures[0] ?? "\u751F\u56FE\u5931\u8D25");
+  }
+  return await imageBytesOf(image, fetchImpl, timeoutMs);
+}
+var MAX_GROK_REFERENCES = 5;
+function dataUrlOf(ref) {
+  return `data:${ref.mime};base64,${Buffer.from(ref.bytes).toString("base64")}`;
+}
+function referenceLimit(shape) {
+  return shape === "grok" ? MAX_GROK_REFERENCES : 1;
+}
+function attachGrokSize(payload, size, singleEdit, quality) {
+  const { aspectRatio, resolution } = grokSizeOf(size);
+  if (aspectRatio && !singleEdit) payload.aspect_ratio = aspectRatio;
+  if (resolution) payload.resolution = resolution;
+  if (quality) payload.quality = quality;
+}
+function applyGrokShape(payload, quality) {
+  const size = stringOf(payload.size) || stringOf(payload.image_size);
+  delete payload.size;
+  delete payload.image_size;
+  delete payload.watermark;
+  attachGrokSize(payload, size, false, quality);
+}
+function proxyHint(api) {
+  const host = hostOf(api);
+  if (!host || /^(localhost|127\.|10\.|192\.168\.|\[::1\])/i.test(host)) return "";
+  if (process.env.NODE_USE_ENV_PROXY) return "";
+  return "\uFF1B\u5982\u679C\u6839\u672C\u6CA1\u8FDE\u4E0A\uFF08\u4E0D\u662F\u63A5\u53E3\u56DE\u7684\u9519\uFF09\uFF0C\u6CE8\u610F Node \u7684 fetch \u9ED8\u8BA4\u4E0D\u8D70\u7CFB\u7EDF\u4EE3\u7406\uFF1A\u7ED9 AstrBot \u8FDB\u7A0B\u8BBE HTTPS_PROXY=http://127.0.0.1:\u7AEF\u53E3 \u5E76\u52A0 NODE_USE_ENV_PROXY=1\uFF08Node 24+\uFF09";
+}
+async function postJsonWithHint(url, headers, payload, fetchImpl, timeoutMs, api) {
+  try {
+    return await postJson(url, headers, payload, fetchImpl, timeoutMs);
+  } catch (e) {
+    const hint = proxyHint(api);
+    throw hint ? new Error(`${errText(e)}${hint}`) : e;
+  }
+}
+async function generateSelfieWithModel(opts, shape, model, upstreamBody, originalPrompt, fetchImpl, log, references, clock) {
   const api = opts.api.trim().replace(/\/+$/, "");
   if (!api) throw new Error("\u81EA\u62CD\u751F\u56FE\u63A5\u53E3\u6CA1\u586B\uFF08selfie_api / image_api\uFF09");
+  if (!references.length) throw new Error("\u6CA1\u6709\u53C2\u8003\u56FE\uFF1A\u8BF7\u5728\u63D2\u4EF6\u914D\u7F6E\u91CC\u4E0A\u4F20 selfie_reference");
+  const reference = references[0];
   const prompt = renderImagePrompt(originalPrompt, opts, clock);
-  logPrompt(log, `selfie-${opts.mode}`, prompt);
-  const size = opts.size.trim() || stringOf(upstreamBody.size) || "1024x1024";
+  logPrompt(log, `selfie-${shape.shape}`, prompt);
+  const timeoutMs = opts.timeoutMs ?? 12e4;
+  let size = opts.size.trim() || stringOf(upstreamBody.size) || "1024x1024";
+  if (shape.shape !== "grok" && !isWxH(size)) {
+    log.warn(`\u5C3A\u5BF8\u300C${size}\u300D\u662F\u6BD4\u4F8B/\u5206\u8FA8\u7387\u5199\u6CD5\uFF0C\u53EA\u6709 grok \u5F62\u72B6\u8BA4\uFF1B\u8FD9\u6B21\u4E0D\u5E26 size\uFF0C\u7528\u670D\u52A1\u5546\u9ED8\u8BA4\u5C3A\u5BF8\u3002`);
+    size = "";
+  }
   const headers = {};
   if (opts.key.trim()) headers.authorization = `Bearer ${opts.key.trim()}`;
-  if (opts.mode === "native") {
-    return await generateNative(opts, api, model, size, prompt, reference, headers, fetchImpl, log);
+  if (shape.shape === "wan") {
+    return await generateNative(opts, api, model, size, prompt, reference, headers, fetchImpl, log, timeoutMs);
   }
-  if (opts.mode === "generation") {
-    const dataUrl = `data:${reference.mime};base64,${Buffer.from(reference.bytes).toString("base64")}`;
+  if (shape.shape === "grok") {
+    const images = references.map((ref) => ({ url: dataUrlOf(ref), type: "image_url" }));
+    const payload = { model, prompt, n: 1 };
+    if (images.length === 1) payload.image = images[0];
+    else payload.images = images;
+    attachGrokSize(payload, size, images.length === 1, (opts.quality ?? "").trim());
+    if (opts.noResponseFormat !== true) payload.response_format = "b64_json";
+    const res2 = await postJsonWithHint(`${api}/images/edits`, headers, payload, fetchImpl, timeoutMs, api);
+    if (!res2.ok) {
+      const detail = (await res2.text()).slice(0, 500);
+      throw new Error(`\u81EA\u62CD\u63A5\u53E3 HTTP ${res2.status}${detail ? `\uFF1A${detail}` : ""}${proxyHint(api)}`);
+    }
+    log.info(`\u81EA\u62CD\u63A5\u53E3\u54CD\u5E94\uFF1AHTTP ${res2.status}\uFF08grok\uFF09\uFF0Ccontent-length=${res2.headers.get("content-length") ?? "?"}`);
+    const image2 = parseImagePayload(await readJson(res2, log));
+    logSelfieImage(image2, log);
+    return image2;
+  }
+  if (shape.shape === "generation") {
     const payload = {
       model,
       prompt,
       n: 1,
-      [opts.imageField.trim() || "image_url"]: opts.imageField.trim() === "image" ? Buffer.from(reference.bytes).toString("base64") : dataUrl
+      [shape.imageField]: shape.imageField === "image" ? Buffer.from(reference.bytes).toString("base64") : dataUrlOf(reference)
     };
     applyCompat(payload, opts);
-    const res2 = await postJson(`${api}/images/generations`, headers, payload, fetchImpl);
+    const res2 = await postJson(`${api}/images/generations`, headers, payload, fetchImpl, timeoutMs);
     if (!res2.ok) {
       const detail = (await res2.text()).slice(0, 500);
       throw new Error(`\u81EA\u62CD\u63A5\u53E3 HTTP ${res2.status}${detail ? `\uFF1A${detail}` : ""}`);
@@ -743,8 +1040,8 @@ async function generateSelfieWithModel(opts, model, upstreamBody, originalPrompt
     logSelfieImage(image2, log);
     return image2;
   }
-  const editField = opts.imageField.trim() || "image_url";
-  const editImage = editField === "image" ? Buffer.from(reference.bytes).toString("base64") : `data:${reference.mime};base64,${Buffer.from(reference.bytes).toString("base64")}`;
+  const editField = shape.imageField;
+  const editImage = editField === "image" ? Buffer.from(reference.bytes).toString("base64") : dataUrlOf(reference);
   const editJsonBody = () => {
     const jsonBody = {
       model,
@@ -752,20 +1049,20 @@ async function generateSelfieWithModel(opts, model, upstreamBody, originalPrompt
       n: 1,
       [editField]: editImage
     };
-    if (opts.noSize !== true) jsonBody.size = size;
+    if (size && opts.noSize !== true) jsonBody.size = size;
     if (opts.noResponseFormat !== true) jsonBody.response_format = "b64_json";
     return jsonBody;
   };
-  const postEditJson = () => postJson(`${api}/images/edits`, headers, editJsonBody(), fetchImpl);
+  const postEditJson = () => postJson(`${api}/images/edits`, headers, editJsonBody(), fetchImpl, timeoutMs);
   let res;
-  if (opts.editJson === true) {
+  if (shape.shape === "relay") {
     res = await postEditJson();
   } else {
     const form = new FormData();
     form.set("model", model);
     form.set("prompt", prompt);
     form.set("n", "1");
-    if (opts.noSize !== true) form.set("size", size);
+    if (size && opts.noSize !== true) form.set("size", size);
     if (opts.noResponseFormat !== true) form.set("response_format", "b64_json");
     form.set("image", new Blob([reference.bytes], { type: reference.mime }), reference.name);
     res = await fetchImpl(`${api}/images/edits`, { method: "POST", headers, body: form });
@@ -786,10 +1083,12 @@ async function generateSelfieWithModel(opts, model, upstreamBody, originalPrompt
   logSelfieImage(image, log);
   return image;
 }
-async function loadSelfieReference(opts, fetchImpl) {
-  const references = opts.references.filter(Boolean);
-  if (!references.length) throw new Error("\u6CA1\u6709\u53C2\u8003\u56FE\uFF1A\u8BF7\u5728\u63D2\u4EF6\u914D\u7F6E\u91CC\u4E0A\u4F20 selfie_reference");
-  return loadReference(references[0], fetchImpl);
+async function loadSelfieReferences(opts, limit, fetchImpl) {
+  const refs = opts.references.filter(Boolean).slice(0, Math.max(1, limit));
+  if (!refs.length) throw new Error("\u6CA1\u6709\u53C2\u8003\u56FE\uFF1A\u8BF7\u5728\u63D2\u4EF6\u914D\u7F6E\u91CC\u4E0A\u4F20 selfie_reference");
+  const out = [];
+  for (const ref of refs) out.push(await loadReference(ref, fetchImpl));
+  return out;
 }
 function applyCompat(payload, opts) {
   if (opts.noResponseFormat === true) delete payload.response_format;
@@ -839,7 +1138,7 @@ function modelListOf(value) {
   }
   return out;
 }
-async function generateNative(opts, api, model, size, prompt, reference, headers, fetchImpl, log) {
+async function generateNative(opts, api, model, size, prompt, reference, headers, fetchImpl, log, timeoutMs = 12e4) {
   const nativeUrl = (opts.nativeUrl ?? "").trim() || `${new URL(api).origin}/api/v1/services/aigc/multimodal-generation/generation`;
   const dataUrl = `data:${reference.mime};base64,${Buffer.from(reference.bytes).toString("base64")}`;
   const parameters = {
@@ -847,7 +1146,7 @@ async function generateNative(opts, api, model, size, prompt, reference, headers
     watermark: false,
     thinking_mode: false
   };
-  if (opts.noSize !== true) parameters.size = nativeSize(size);
+  if (size && opts.noSize !== true) parameters.size = nativeSize(size);
   const payload = {
     model,
     input: {
@@ -858,7 +1157,7 @@ async function generateNative(opts, api, model, size, prompt, reference, headers
     },
     parameters
   };
-  const res = await postJson(nativeUrl, headers, payload, fetchImpl);
+  const res = await postJson(nativeUrl, headers, payload, fetchImpl, timeoutMs);
   log.info(`\u81EA\u62CD\u63A5\u53E3\u54CD\u5E94\uFF1AHTTP ${res.status}\uFF08native\uFF09\uFF0Ccontent-length=${res.headers.get("content-length") ?? "?"}`);
   if (!res.ok) {
     const detail = (await res.text()).slice(0, 500);
@@ -955,12 +1254,12 @@ function parseImagePayload(payload) {
   }
   throw new Error("\u81EA\u62CD\u63A5\u53E3\u8FD4\u56DE\u91CC\u6CA1\u6709\u56FE\u7247\uFF08\u65E2\u6CA1\u6709 b64_json \u4E5F\u6CA1\u6709 url\uFF09");
 }
-async function postJson(url, headers, payload, fetchImpl) {
+async function postJson(url, headers, payload, fetchImpl, timeoutMs = 12e4) {
   return fetchImpl(url, {
     method: "POST",
     headers: { ...headers, "content-type": "application/json" },
     body: JSON.stringify(payload),
-    signal: AbortSignal.timeout(12e4)
+    signal: AbortSignal.timeout(timeoutMs)
   });
 }
 async function readJson(res, log) {
@@ -1035,37 +1334,82 @@ async function importPhotoHelpers(root) {
   if (typeof photoPrompt !== "function" || typeof spotFromBeat !== "function") {
     throw new Error("\u4E0A\u6E38 photo.ts \u6CA1\u6709\u5BFC\u51FA photoPrompt/spotFromBeat\uFF1B\u8BF7\u68C0\u67E5 raw \u66F4\u65B0");
   }
+  const cityIdOf = await loadCityIdLookup(root);
   return {
     photoPrompt,
-    spotFromBeat
+    spotFromBeat,
+    ...cityIdOf ? { cityIdOf } : {}
   };
 }
-async function buildScenePrompt(snapshot, style) {
+async function loadCityIdLookup(root) {
+  try {
+    const path = join8(root, "src", "geo", "cities.ts");
+    if (!existsSync7(path)) return void 0;
+    const mod = await import(pathToFileURL2(path).href);
+    const byName = mod.cityByName;
+    if (typeof byName !== "function") return void 0;
+    return (nameOrId) => {
+      const key = nameOrId.trim();
+      if (!key) return "";
+      try {
+        const city = byName(key);
+        return typeof city?.id === "string" ? city.id : "";
+      } catch {
+        return "";
+      }
+    };
+  } catch {
+    return void 0;
+  }
+}
+async function buildScenePrompt(snapshot, styleOrOptions, maybeOptions) {
+  const options = typeof styleOrOptions === "string" ? { ...maybeOptions ?? {}, style: styleOrOptions } : styleOrOptions;
   const helpers = await loadPhotoHelpers();
   const hour = hourOf(snapshot.clock);
   const leg = asRecord(snapshot.leg);
-  const onRoad = snapshot.mode === "traveling" && leg !== null;
   const place = asRecord(snapshot.place);
-  const city = onRoad ? text(leg?.to) : text(place?.name);
+  const onRoad = snapshot.mode === "traveling" && leg !== null;
+  const pastHalf = onRoad && progressPastHalf(leg?.progress);
+  const useDest = onRoad && pastHalf;
+  const city = useDest ? text(leg?.to) || text(place?.name) : text(place?.name);
   if (!city) throw new Error("\u5FEB\u7167\u91CC\u6CA1\u6709\u53EF\u7528\u7684\u57CE\u5E02\u540D");
+  const cityId = useDest ? helpers.cityIdOf?.(text(leg?.to)) ?? "" : text(place?.id);
   const spot = onRoad ? "" : spotFromTimeline(snapshot, hour, helpers.spotFromBeat);
   const weather = text(snapshot.weather);
   const feeling = text(snapshot.feeling);
   return helpers.photoPrompt({
     city,
+    ...cityId ? { cityId } : {},
     ...spot ? { spot } : {},
     hour,
     ...weather ? { weather } : {},
     ...feeling ? { feel: feeling } : {},
-    style,
+    ...options.style ? { style: options.style } : {},
+    ...options.minimal === true ? { minimal: true } : {},
+    ...options.cast ? { cast: options.cast } : {},
     onRoad,
     ...onRoad ? { mode: text(leg?.mode) } : {}
   }).trim();
 }
 function hourOf(clock) {
-  const m = /^(\d{1,2}):/.exec(text(clock));
-  const hour = m ? Number(m[1]) : Number.NaN;
-  return Number.isFinite(hour) && hour >= 0 && hour <= 23 ? hour : 10;
+  const m = /^(\d{1,2})[:：](\d{1,2})$/.exec(text(clock));
+  if (!m) {
+    const bare = Number(text(clock));
+    return Number.isFinite(bare) && bare >= 0 && bare <= 23 ? Math.round(bare) : 10;
+  }
+  const hour = Number(m[1]);
+  const minute = Number(m[2]);
+  if (!Number.isFinite(hour) || !Number.isFinite(minute) || hour > 23 || minute > 59) return 10;
+  return Math.min(23, Math.round(hour + minute / 60));
+}
+function number(value) {
+  const n = typeof value === "number" ? value : Number(text(value));
+  return Number.isFinite(n) ? n : null;
+}
+function progressPastHalf(value) {
+  const p = number(value);
+  if (p === null) return false;
+  return p >= 50 || p >= 0.5 && p < 1;
 }
 function spotFromTimeline(snapshot, hour, spotFromBeat) {
   const items = Array.isArray(snapshot.timeline) ? snapshot.timeline : [];
@@ -1088,7 +1432,7 @@ function text(value) {
 }
 
 // adapter/bridge.ts
-var BRIDGE_VERSION = true ? "1.0.8" : "dev";
+var BRIDGE_VERSION = true ? "1.0.9" : "dev";
 function readLocalNowPlaying(dataDir) {
   try {
     const path = join9(dataDir, "nowplaying.json");
@@ -1315,21 +1659,31 @@ var RawBridge = class {
   capabilities() {
     const world = this.world;
     if (!world) return {};
-    let answerAsk = false;
-    let returnHome = false;
-    let photoSubject = false;
+    const answer = {};
     try {
-      answerAsk = typeof world.answerAsk === "function";
+      answer.answerAsk = typeof world.answerAsk === "function";
       const tools = this.tools();
       const names = new Set(tools.map((t) => t.name));
-      returnHome = names.has("journey_return_home");
+      answer.returnHome = names.has("journey_return_home");
       const photo = tools.find((t) => t.name === "journey_photo");
-      const props = photo?.parameters?.properties;
-      photoSubject = !!props && "subject" in props;
+      const props = photo?.parameters?.properties ?? {};
+      answer.photoSubject = "subject" in props;
+      answer.photoFocus = "focus" in props;
+      answer.photoDescribe = "describe" in props;
+      answer.planChange = names.has("journey_plan_change");
+      answer.setSlot = names.has("journey_set_slot");
+      answer.eat = names.has("journey_eat");
+      answer.hotelNight = names.has("journey_hotel_night");
+      answer.spotRide = names.has("journey_spot_ride");
+      answer.rentCar = names.has("journey_rent_car");
+      answer.rest = names.has("journey_rest");
+      answer.signpost = names.has("journey_signpost");
+      const ids = new Set((this.ui.panels ?? []).map((p) => p?.id).filter(Boolean));
+      answer.matesPanel = ids.has("mates");
     } catch {
       return {};
     }
-    return { answerAsk, returnHome, photoSubject };
+    return answer;
   }
   defaultConfig() {
     if (!this.rawDefaults) throw new Error("raw \u8FD8\u6CA1\u542F\u52A8\uFF0C\u9ED8\u8BA4\u914D\u7F6E\u4E0D\u53EF\u7528");
@@ -1342,6 +1696,28 @@ var RawBridge = class {
   get ui() {
     return this.w().webUi();
   }
+  /**
+   * 「接口形状」的解析输入。
+   *
+   * 自拍和空镜要分开解析：`selfie_api` 常常指向另一家服务商（典型组合是
+   * 「本地 ComfyUI 画风景 + 云端画自拍」），两者的接口地址压根不是一个。
+   * 旧三件套在这里只是**透传**，怎么折成形状由 `selfie.ts` 一处决定。
+   *
+   * 一起带上候选模型：`auto` 时形状首先按**模型名**认（中转站一个域名后面挂着几十家模型，
+   * 地址说明不了任何事）。这里给的是第一个候选，用于启动日志与配错提示；
+   * 真正发请求时代理会按每一次实际用的模型再认一遍。
+   */
+  shapeInput(cfg, api) {
+    const selfieModel = stringOf2(cfg.selfieModel).trim();
+    return {
+      shape: stringOf2(cfg.imageShape),
+      api,
+      models: selfieModel ? [selfieModel] : this.imageModels(),
+      mode: stringOf2(cfg.selfieMode).toLowerCase(),
+      editJson: cfg.selfieEditJson === true,
+      imageField: stringOf2(cfg.selfieImageField)
+    };
+  }
   selfieOptions() {
     const cfg = this.cfg;
     if (!cfg || cfg.selfieEnabled !== true) return null;
@@ -1350,21 +1726,28 @@ var RawBridge = class {
     const references = rawRefs.filter((v) => typeof v === "string" && v.trim().length > 0).map((ref) => this.resolveReference(ref.trim()));
     const modeRaw = stringOf2(cfg.selfieMode).toLowerCase();
     const selfieModel = stringOf2(cfg.selfieModel).trim();
+    const api = stringOf2(cfg.selfieApi) || stringOf2(cfg.imageApi);
+    const shape = resolveImageShape(this.shapeInput(cfg, api));
     return {
       enabled: true,
       references,
-      api: stringOf2(cfg.selfieApi) || stringOf2(cfg.imageApi),
+      api,
       key: stringOf2(cfg.selfieKey) || stringOf2(cfg.imageKey),
       // 自拍模型没单独填时，用「生图模型名」的整个列表按顺序降级。
       model: selfieModel ? [selfieModel] : this.imageModels(),
-      mode: modeRaw === "generation" || modeRaw === "native" ? modeRaw : "edit",
-      // 编辑接口直接发 JSON：给只认 application/json 的中转站/上游。
+      // 新面板值 + 旧三件套一起交下去：resolveImageShape 是唯一的解析点。
+      shape: stringOf2(cfg.imageShape),
+      mode: modeRaw,
+      // 编辑接口直接发 JSON：等价于形状 `relay`（旧配置里还留着这个开关）。
       editJson: cfg.selfieEditJson === true,
       nativeUrl: stringOf2(cfg.selfieNativeUrl),
       size: stringOf2(cfg.selfieSize),
       imageField: stringOf2(cfg.selfieImageField) || "image_url",
+      // Grok 的 quality 不进面板：默认 auto（编辑请求上就是 medium）已经够好。
+      quality: stringOf2(cfg.imageQuality).trim(),
+      timeoutMs: selfieTimeoutMs(Number(cfg.imageTimeoutSec) || 0),
       subject: stringOf2(cfg.selfieSubject) || "\u5979\u672C\u4EBA",
-      promptTemplate: this.selfieTemplate(cfg),
+      promptTemplate: this.selfieTemplate(cfg, shape),
       // 画风从这条路径起也生效：模板里的 {style} 就是它。
       style: this.imageStyle(),
       // 兼容开关：有些上游不认 response_format / size，带上就 400。
@@ -1373,15 +1756,25 @@ var RawBridge = class {
     };
   }
   /**
-   * 自拍模板的取值顺序：新字段 `imagePromptTemplate` → 旧字段 `selfiePrompt` → 空串。
+   * 出镜模板的取值顺序：**统一模板** `imagePromptTemplate` → 旧字段 `selfiePrompt`
+   * （兼容读取，面板上已经合并掉了）→ 按形状给的内置默认（两处都没写过自己的内容时）。
    *
-   * 空串交给 `selfie.ts` 回落到内置默认模板；老用户只填过 `selfie_prompt` 的，
-   * 内容原样生效，不要求他重填一遍。
+   * 空串交给 `selfie.ts` 回落到通用默认模板。老用户只填过 `selfie_prompt` 的，
+   * 内容原样生效，不要求他重填一遍 —— **绝不**因为换了服务商就覆盖用户写的提示词。
+   *
+   * 「填过」的判据是 `isBuiltInTemplate`：老版本的面板默认值和插件迁移都曾把通用模板
+   * 落进这个字段，非空就当用户写过，Grok 那份编辑型默认模板就永远轮不到。
+   *
+   * 唯一按形状换默认值的是 Grok：它的官方提示词纪律要求「编辑请求先说要改什么、
+   * 再一句话锁定主体」，而通用默认模板里那一长串「不要换脸、不要变成陌生人、
+   * 没有文字水印边框」正是它建议避免的写法。
    */
-  selfieTemplate(cfg) {
+  selfieTemplate(cfg, shape) {
     const fresh = stringOf2(cfg.imagePromptTemplate).trim();
-    if (fresh) return fresh;
-    return stringOf2(cfg.selfiePrompt).trim();
+    if (fresh && !isBuiltInTemplate(fresh)) return fresh;
+    const legacy = stringOf2(cfg.selfiePrompt).trim();
+    if (legacy && !isBuiltInTemplate(legacy)) return legacy;
+    return shape.shape === "grok" ? DEFAULT_GROK_TEMPLATE : "";
   }
   /** 「出镜自拍」开了、但生图协议是 ComfyUI 且没单独配 selfieApi —— 自拍/汇报配图应整体停用。 */
   comfySelfieBlocked(cfg) {
@@ -1411,6 +1804,23 @@ var RawBridge = class {
     return cfg ? stringOf2(cfg.imageStyle).trim() : "";
   }
   /**
+   * 汇报配图要交给上游 `photoPrompt` 的三件配置。
+   *
+   * 上游自动拍照那一路传的是 `style / minimal / cast`（1.8.0 `world.ts` 的 `maybePhoto`）。
+   * 后两件是 1.6/1.7 加上的：`imageMinimal` = 大模型认得这地方时砍掉城市锚点，
+   * `imageCast` = 画面里出不出人。少传一件就会变成「相册按设置出图、汇报图不按设置」——
+   * 和当初「画风不生效」是同一类分裂，所以这里一次给全。
+   */
+  sceneConfigOptions() {
+    const cfg = this.cfg;
+    if (!cfg) return { style: "" };
+    return {
+      style: stringOf2(cfg.imageStyle).trim(),
+      minimal: cfg.imageMinimal === true,
+      cast: stringOf2(cfg.imageCast).trim()
+    };
+  }
+  /**
    * 「生图模型名」列表。上游只认一个字符串，所以列表由套壳维护：
    * Python 侧写成 `imageModels`，老的 `imageModel` 字符串也兼容。
    */
@@ -1422,34 +1832,83 @@ var RawBridge = class {
   installSelfie() {
     this.uninstallSelfie?.();
     this.uninstallSelfie = null;
+    const cfg = this.cfg ?? {};
     const selfie = this.selfieOptions();
     const models = this.imageModels();
-    if (!selfie && this.cfg && this.comfySelfieBlocked(this.cfg)) {
+    if (!selfie && this.comfySelfieBlocked(cfg)) {
       this.log.info("\u751F\u56FE\u534F\u8BAE\u662F ComfyUI\uFF1A\u81EA\u62CD\u5957\u58F3\u4E0E\u4E3B\u52A8\u6C47\u62A5\u914D\u56FE\u4E0D\u751F\u6548\uFF08\u8981\u7528\u7684\u8BDD\u5355\u72EC\u914D selfie_api \u6307\u5411\u4E91\u7AEF\u751F\u56FE\u670D\u52A1\uFF09\u3002");
     }
     const scene = selfie ? null : this.sceneOptions();
-    const cfg = this.cfg;
     const compat = {
-      noResponseFormat: cfg?.imageNoResponseFormat === true,
-      noSize: cfg?.imageNoSize === true
+      noResponseFormat: cfg.imageNoResponseFormat === true,
+      noSize: cfg.imageNoSize === true
     };
     const compatActive = compat.noResponseFormat || compat.noSize;
-    if (!selfie && !scene && models.length === 0 && !compatActive) return;
-    const proxy = installPhotoProxy({ models, selfie, scene, compat, clock: () => this.localClock() }, this.log);
+    const sceneShapeInput = this.shapeInput(cfg, stringOf2(cfg.imageApi));
+    const sceneModels = models.length ? models : [""];
+    const sceneMayUseGrok = sceneModels.some(
+      (model) => resolveImageShape({ ...sceneShapeInput, model }).shape === "grok"
+    );
+    if (!selfie && !scene && models.length === 0 && !compatActive && !sceneMayUseGrok) return;
+    const proxy = installPhotoProxy({
+      models,
+      selfie,
+      scene,
+      compat,
+      shape: sceneShapeInput,
+      quality: stringOf2(cfg.imageQuality).trim(),
+      clock: () => this.localClock()
+    }, this.log);
     this.uninstallSelfie = proxy.uninstall;
     this.proxyFetch = proxy.fetch;
+    const activeShape = selfie ? resolveImageShape(selfie) : resolveImageShape({ ...sceneShapeInput, model: sceneModels[0] ?? "" });
+    this.warnAboutShape(cfg, activeShape);
     if (selfie) {
+      const candidates = modelListOf2(selfie.model);
+      const shapes = (candidates.length ? candidates : [""]).map(
+        (model) => resolveImageShape({ ...selfie, model })
+      );
+      const chain = candidates.length > 1 ? `\u964D\u7EA7\u94FE\u5F62\u72B6 ${candidates.map((model, i) => `${model}\u2192${shapes[i].shape}`).join("\u3001")}` : describeShape(shapes[0], candidates[0] ?? "");
       this.log.info(
-        `\u81EA\u62CD\u5957\u58F3\u5DF2\u542F\u7528\uFF1A${selfie.mode} \u6A21\u5F0F\uFF0C\u53C2\u8003\u56FE ${selfie.references.length} \u5F20${selfie.references.length ? "" : "\uFF08\u7F3A\u5931\uFF0C\u7167\u7247\u4F1A\u5931\u8D25\uFF09"}`
+        `\u81EA\u62CD\u5957\u58F3\u5DF2\u542F\u7528\uFF1A${chain}\uFF0C\u53C2\u8003\u56FE ${selfie.references.length} \u5F20${selfie.references.length ? "" : "\uFF08\u7F3A\u5931\uFF0C\u7167\u7247\u4F1A\u5931\u8D25\uFF09"}`
       );
     }
     if (models.length > 1) {
       this.log.info(`\u751F\u56FE\u6A21\u578B\u964D\u7EA7\u5DF2\u542F\u7528\uFF1A${models.join(" \u2192 ")}`);
     }
-    const templateSource = cfg && stringOf2(cfg.imagePromptTemplate).trim() ? "image_prompt_template" : cfg && stringOf2(cfg.selfiePrompt).trim() ? "selfie_prompt\uFF08\u65E7\u5B57\u6BB5\uFF09" : "\u5185\u7F6E\u9ED8\u8BA4";
+    const freshTemplate = stringOf2(cfg.imagePromptTemplate).trim();
+    const legacyTemplate = stringOf2(cfg.selfiePrompt).trim();
+    const templateSource = freshTemplate && !isBuiltInTemplate(freshTemplate) ? "image_prompt_template" : legacyTemplate && !isBuiltInTemplate(legacyTemplate) ? "selfie_prompt\uFF08\u65E7\u5B57\u6BB5\uFF09" : activeShape.shape === "grok" ? "\u5185\u7F6E\u9ED8\u8BA4\uFF08grok \u7F16\u8F91\u578B\uFF09" : "\u5185\u7F6E\u9ED8\u8BA4";
     this.log.info(
       `\u751F\u56FE\u63D0\u793A\u8BCD\uFF1A\u753B\u98CE\u300C${this.imageStyle() || "\uFF08\u7559\u7A7A=\u771F\u5B9E\u65C5\u884C\u7167\u7247\uFF09"}\u300D\uFF5C\u6A21\u677F ${templateSource}\uFF5C\u7A7A\u955C\u5957\u6A21\u677F ${scene ? "\u5F00" : "\u5173"}`
     );
+  }
+  /**
+   * 形状配错了的两条提示。
+   *
+   * 为什么要专门 warn：Grok 这类服务端的形状错误**不一定报回来**。它可能收下整个请求、
+   * 把不认识的 `image_url` 丢掉，然后 200 出一张跟参考图毫无关系的照片 —— 用户看到的是
+   * 「她换了个人」，日志里看到的是 `HTTP 200`。等到那时候没人会去猜形状。
+   *
+   * 判据先看**模型名**（`grok-imagine-image` 这种名字比域名有说服力，中转站上尤其如此），
+   * 域名只是另一个来源。
+   */
+  warnAboutShape(cfg, shape) {
+    const api = stringOf2(cfg.selfieApi) || stringOf2(cfg.imageApi);
+    const models = [stringOf2(cfg.selfieModel), ...this.imageModels()].filter(Boolean);
+    const grokModel = models.find((model) => modelShapeHint(model) === "grok") ?? "";
+    const pinned = shape.source === "panel" || shape.source === "legacy";
+    if (pinned && shape.shape !== "grok" && (grokModel || /api\.x\.ai/i.test(api))) {
+      this.log.warn(
+        `${grokModel ? `\u751F\u56FE\u6A21\u578B\u540D ${grokModel} \u662F Grok\uFF08xAI\uFF09` : "\u63A5\u53E3\u5730\u5740\u662F api.x.ai"}\uFF0C\u4F46\u5F62\u72B6\u88AB\u9489\u6B7B\u5728\u522B\u7684\u5199\u6CD5\u4E0A\uFF1AGrok \u7684 /images/edits \u53EA\u6536 application/json\uFF0C\u53C2\u8003\u56FE\u5FC5\u987B\u662F image:{url} \u5BF9\u8C61\uFF0C\u4E5F\u6CA1\u6709 size \u8FD9\u4E2A\u5B57\u6BB5\u3002\u6700\u574F\u7684\u60C5\u51B5\u662F\u5B83\u6536\u4E0B\u8BF7\u6C42\u3001\u628A\u4E0D\u8BA4\u8BC6\u7684\u5B57\u6BB5\u4E22\u6389\uFF0C\u51FA\u4E00\u5F20\u548C\u53C2\u8003\u56FE\u6BEB\u65E0\u5173\u7CFB\u7684\u7167\u7247\u3002\u628A\u300C\u751F\u56FE\xB7\u63A5\u53E3\u5F62\u72B6\u300D\u6539\u6210 grok\uFF0C\u6216\u7559 auto \u8BA9\u5B83\u6309\u6A21\u578B\u540D\u8BA4\u3002`
+      );
+      return;
+    }
+    if (shape.shape === "grok" && !this.comfySelfieBlocked(cfg) && stringOf2(cfg.imageProtocol).trim().toLowerCase() !== "comfyui" && (stringOf2(cfg.imageWatermark).trim().toLowerCase() || "auto") !== "off") {
+      this.log.info(
+        "Grok \u4E0D\u5728\u56FE\u4E0A\u70E7\u300CAI\u751F\u6210\u300D\u6C34\u5370\uFF1A\u300C\u6C34\u5370\u5904\u7406\u300D\u4FDD\u6301 auto \u4F1A\u767D\u767D\u88C1\u6389\u6BCF\u5F20\u56FE\u5E95\u90E8 8%\uFF08\u6BD4\u4F8B\u4E5F\u8DDF\u7740\u53D8\uFF09\uFF0C\u5EFA\u8BAE\u8BBE\u6210 off\u3002"
+      );
+    }
   }
   /**
    * 她所在城市的当地时间 `HH:MM`（来自 raw 的 UI 快照）。
@@ -1469,23 +1928,28 @@ var RawBridge = class {
   }
   /**
    * 主动汇报附图：和 `/journey_photo`、自动拍照用**同一个场景描述**（上游
-   * `photoPrompt()`，含用户的「画面风格」），末尾再附一行她此刻在做什么。
+   * `photoPrompt()`，含用户的「画面风格」与极简/人物开关），末尾再附一行她此刻在做什么。
    * 不写上游 photo 事件、不进相册。
    *
-   * 以前这里直接拿汇报文本当提示词，`image_style` 一个字都不参与 —— 同一个人设，
+   * **配图不要求自拍**：开着 `selfie_enabled` 就带参考图出她的自拍；关着就出她眼前的景
+   * （走空镜模板，守住「画面里没有人物」）。以前这里绑死在自拍链路上，于是
+   * 「不想每句话都塞一张自拍、但想配一张风景」这种用法直接配不出来。
+   *
+   * 以前这里还直接拿汇报文本当提示词，`image_style` 一个字都不参与 —— 同一个人设，
    * 相册里是动漫、主动汇报里是真人照片。上游导入失败或快照缺字段时退回旧写法，
    * 汇报照发，绝不因为配图链路挂掉而丢整条消息。
    */
   async reportImage(scene) {
-    const options = this.selfieOptions();
-    if (!options) return null;
+    const cfg = this.cfg ?? {};
+    const api = stringOf2(cfg.selfieApi) || stringOf2(cfg.imageApi);
+    if (!api || this.comfySelfieBlocked(cfg)) return null;
     const reportText = (scene ?? "").trim().slice(0, 120);
     const fallback = reportText ? `${reportText}
 
 \u6B64\u523B\uFF1A${this.now()}` : this.now();
     let prompt = fallback;
     try {
-      const base = await buildScenePrompt(await this.snapshot(), this.imageStyle());
+      const base = await buildScenePrompt(await this.snapshot(), this.sceneConfigOptions());
       prompt = reportText ? `${base}
 
 \u5979\u6B64\u523B\uFF1A${reportText}` : base;
@@ -1494,7 +1958,25 @@ var RawBridge = class {
     }
     try {
       const clock = await this.localClock();
-      const image = await generateSelfieBytes(prompt, options, this.proxyFetch, this.log, clock ?? void 0);
+      const selfie = this.selfieOptions();
+      if (selfie) {
+        const image2 = await generateSelfieBytes(prompt, selfie, this.proxyFetch, this.log, clock ?? void 0);
+        return image2.bytes;
+      }
+      const image = await generateSceneImageBytes(prompt, {
+        api,
+        key: stringOf2(cfg.selfieKey) || stringOf2(cfg.imageKey),
+        model: this.imageModels(),
+        shape: this.shapeInput(cfg, api),
+        compat: {
+          noResponseFormat: cfg.imageNoResponseFormat === true,
+          noSize: cfg.imageNoSize === true
+        },
+        quality: stringOf2(cfg.imageQuality).trim(),
+        size: stringOf2(cfg.imageSize),
+        timeoutMs: selfieTimeoutMs(Number(cfg.imageTimeoutSec) || 0),
+        scene: this.sceneOptions()
+      }, this.proxyFetch, this.log, clock ?? void 0);
       return image.bytes;
     } catch (e) {
       this.log.warn(`\u6C47\u62A5\u914D\u56FE\u5931\u8D25\uFF1A${e instanceof Error ? e.message : String(e)}`);
@@ -1547,7 +2029,7 @@ import { rmSync, writeFileSync as writeFileSync3 } from "node:fs";
 import { join as join10 } from "node:path";
 
 // adapter/compat/private.ts
-var TIMER_KEYS = ["timer", "bootTimer", "wishTimer"];
+var TIMER_KEYS = ["timer", "bootTimer", "heartTimer", "versionTimer", "reportRetryTimer", "wishTimer"];
 function pauseTimers(world) {
   const w = world;
   for (const key of TIMER_KEYS) {

@@ -67,7 +67,7 @@
     "description": "【旅行】碰面服务器地址",
     "type": "string",
     "default": "",
-    "hint": "填了她在同城能看到别的桌宠（作者公共池：https://cooppetsjourney.top），到站会提一句这一带还有谁、可以约着一起走。留空＝照常旅行，只是永远一个人。可见的是宠物名/城市/时段，24 小时过期，只能看不能聊。"
+    "hint": "填了她在同城能看到别的桌宠（作者公共池：https://cooppetsjourney.top），到站会提一句这一带还有谁、可以约着一起走。留空＝照常旅行，只是永远一个人。可见的是宠物名/城市/时段，24 小时过期，只能看不能聊。填上之后还会顺带开启：到站写足迹、`/journey_signpost` 留路标、`/journey_mates` 看同行过的人。"
   },
   "amap_key": {
     "description": "【旅行】高德密钥",
@@ -102,10 +102,10 @@
     "hint": "留空跟插件数据目录；填同步盘则日记和旅行记忆跟着人走。state.json 永远只在本机。"
   },
   "photo_dir": {
-    "description": "【数据】照片存放目录（可留空）",
+    "description": "【数据】照片另外再存一份的目录（可留空）",
     "type": "string",
     "default": "",
-    "hint": "留空＝插件数据目录。填绝对路径可和日记放同一个同步盘目录。"
+    "hint": "注意这不是「照片存哪儿」：主份永远在插件数据目录（配了「日记/旅行记忆位置」就跟着同步盘走），这里填了是**再复制一份**到你指定的目录，方便和日记一起备份。上游 1.6.15 修好了「填了不生效」，改完下一张立即生效、不用重启。"
   },
   "image_protocol": {
     "description": "【生图】接口类型",
@@ -121,7 +121,7 @@
     "description": "【生图】接口地址",
     "type": "string",
     "default": "",
-    "hint": "OpenAI 兼容根地址，填到 /v1 为止；ComfyUI 填服务根地址。留空不拍照。"
+    "hint": "OpenAI 兼容根地址，填到 /v1 为止；ComfyUI 填服务根地址。留空不拍照。用了上面的服务商预设时这里可以留空。"
   },
   "image_key": {
     "description": "【生图】密钥",
@@ -142,23 +142,29 @@
     "default": "",
     "hint": "对所有出图生效：相册照片、/journey_photo、主动汇报配图。留空真实旅行照片；none = 不指定风格。想固定二次元就填「动漫画风」。"
   },
+  "image_minimal": {
+    "description": "【生图】极简提示词",
+    "type": "bool",
+    "default": false,
+    "hint": "决定发给画图模型的那段画面描述写多长。关着＝把知道的都写上：城市、真景点、光线、天气、体感，一整段。打开＝只写「哪儿 ＋ 哪个景点 ＋ 什么时候」，后面的地理细节和气候句全砍掉。什么时候开：模型本来就认得这地方，长描述反而把它带跑（写了「丹霞山红色砂砾岩」它画成沙漠）。什么时候没用：抬头拍天、在路上拍窗外，那两种本来就不带这段描述。跟「画面风格」互不影响：风格照发，砍的只是地理与气候那部分。"
+  },
   "image_size": {
     "description": "【生图】出图尺寸",
     "type": "string",
     "default": "",
-    "hint": "宽x高，如 1664x928（横 16:9）、1152x1536（竖 3:4）。留空＝1024x1024 方形。ComfyUI 会自动吸附到 8 的倍数；云端填了不支持的值会被拒。自拍留空时也跟随这里。"
+    "hint": "三种写法：宽x高（如 1664x928 横 16:9、1152x1536 竖 3:4）、比例（如 3:4）、分辨率（1k / 1.5k / 2k）。后两种只有接口形状 grok 认（翻成 aspect_ratio + resolution），其他形状下写比例/分辨率会被忽略、改用服务商默认尺寸。留空＝1024x1024 方形。ComfyUI 会自动吸附到 8 的倍数；云端填了不支持的值会被拒。自拍留空时也跟随这里。"
   },
-  "image_no_response_format": {
-    "description": "【生图】不发 response_format",
-    "type": "bool",
-    "default": false,
-    "hint": "兼容开关：打开后所有出图请求都不带 response_format，改用服务商默认返回格式。有的中转站/上游不认这个字段会报 400，勾上即可。默认取 b64_json（图不落地、不依赖外链可下载）。"
-  },
-  "image_no_size": {
-    "description": "【生图】不发 size",
-    "type": "bool",
-    "default": false,
-    "hint": "兼容开关：打开后所有出图请求都不带 size，用服务商默认尺寸。有的上游会回「Argument not supported: size」，勾上即可；此时「出图尺寸」「自拍尺寸」都不生效。"
+  "image_compat": {
+    "description": "【生图】请求字段兼容",
+    "type": "string",
+    "default": "none",
+    "options": [
+      "none",
+      "no_size",
+      "no_format",
+      "both"
+    ],
+    "hint": "有的服务商对请求体里的某些字段直接回 400。它合并了旧的「不发 size」「不发 response_format」两个开关：no_size 对应报错点名 size（「Argument not supported: size」，这时「出图尺寸」「自拍尺寸」都不生效）；no_format 对应报错点名 response_format（改用服务商默认返回格式；默认我们是要 b64_json，图不落地、不依赖外链再下载一次）；both = 两个都不发。按报错只勾对应那一个，不要一次全关。接口形状已经处理掉的不重复管：grok 本来就不发 size。"
   },
   "image_watermark": {
     "description": "【生图】「AI生成」水印处理",
@@ -169,7 +175,7 @@
       "off",
       "crop"
     ],
-    "hint": "auto = 云端出的图裁掉底边一条、本地 ComfyUI 不动；off = 一律不裁；crop = 一律裁。裁的是底部 8%。"
+    "hint": "auto = 云端出的图裁掉底边一条、本地 ComfyUI 不动；off = 一律不裁；crop = 一律裁。裁的是底部 8%。接口形状是 grok 时建议设 off：Grok 不在图上烧「AI生成」，auto 只会白白切掉一截构图（比例也跟着变）。"
   },
   "image_timeout_sec": {
     "description": "【生图】出图最多等几秒",
@@ -208,28 +214,22 @@
     "hint": "留空自动找（看哪个 CLIPTextEncode 被采样器的 negative 指着）。自动找不准时把节点编号填这儿。"
   },
   "image_prompt_template": {
-    "description": "【模板】生图提示词模板（出镜）",
+    "description": "【模板】统一提示词模板（出镜）",
     "type": "text",
     "default": "一张自拍照片：{subject}在画面里，手机前置镜头近距离自拍，脸和上半身清晰，眼睛看着镜头，表情自然。\n画风：{style}\n时间：{time}（{clock}）。\n背景：{scene}\n参考图是{subject}的长相参考：保持五官、脸型、发型、肤色、年龄和气质一致；不要换脸，不要变成陌生人，不要照搬参考图的背景和衣服；按上面的画风绘制，不要自行改成真人照片。\n画面里只有{subject}一个人，没有文字、水印、边框。",
-    "hint": "开自拍时所有出图（含主动汇报配图）都用它。可用 {scene}、{subject}、{style}（画面风格）、{time}（时段，如「黄昏」）、{clock}（当地时间，如「18:12」）；留空回退旧的 selfie_prompt，再空就用内置默认。别在模板里写死「真实照片质感」——那会盖掉「画面风格」。"
+    "hint": "出镜出图（相册、/journey_photo、主动汇报配图）都用这一份，旧的「自拍提示词模板」已合并进来。这里显示的就是内置默认：**原样留着或清空＝按接口形状用内置默认**；改一个字就以此为准。唯一例外：模型名含 grok/imagine 时（Grok 只认编辑型写法），留空会用另一份「先说要改什么、再锁定身份」的默认模板，不看这一份 —— 想让 Grok 也照这里的写，就把内容改成你要的。可用 {scene}、{subject}、{style}、{time}、{clock}，含义见 README「提示词模板」。别写死「真实照片质感」——那会盖掉「画面风格」。"
   },
   "image_prompt_scene_template": {
     "description": "【模板】空镜提示词模板",
     "type": "text",
     "default": "画风：{style}\n{scene}\n时间：{time}（{clock}）。\n画面里没有人物，没有文字，没有水印，没有边框。",
-    "hint": "只在「生图必须含自拍」关着时用（不带参考图的纯空镜）。留空用内置默认。务必保留「画面里没有人物」这句，否则风景照里会被塞进陌生人。"
+    "hint": "自拍关着时的出镜图（含汇报配图）用它，这里显示的就是内置默认（留空也用它）。最后一句「画面里没有人物」别删，否则风景照里会被塞进陌生人。"
   },
   "image_prompt_for_scene": {
     "description": "【模板】空镜也套用模板",
     "type": "bool",
     "default": true,
     "hint": "关掉就回到旧行为：空镜只用上游原话（写实旅行照片 / 画面风格前缀），模板不参与。"
-  },
-  "selfie_prompt": {
-    "description": "【模板】自拍提示词模板（旧字段）",
-    "type": "text",
-    "default": "",
-    "hint": "已由「生图提示词模板」接管，留空即可。旧配置里填过且「生图提示词模板」为空时，仍按这里的内容生效；两者都空则用内置默认。可用占位符同「生图提示词模板」。"
   },
   "selfie_enabled": {
     "description": "【自拍】生图必须含自拍",
@@ -247,7 +247,7 @@
       "jpeg",
       "webp"
     ],
-    "hint": "上传角色参考图（正脸清晰、无遮挡最好）。生图时作为 image-to-image 的参考，保持同一张脸。超过 600KB 会自动压一份（最长边 1024）再发给接口，原图不动——图太大时上游会 502，或者收下图却不用，人物就和参考图对不上。"
+    "hint": "上传角色参考图（正脸清晰、无遮挡最好）。生图时作为 image-to-image 的参考，保持同一张脸。接口形状是 grok 时这里可以传**多张**（最多 5 张不同角度/表情的正脸，一起喂进去锁同一个人；提示词里能用 <IMAGE_0>、<IMAGE_1> 指代），其他形状只用第一张。超过 600KB 会自动压一份（最长边 1024）再发给接口，原图不动——图太大时上游会 502，或者收下图却不用，人物就和参考图对不上。"
   },
   "selfie_reference_path": {
     "description": "【自拍】参考图路径（可选）",
@@ -271,7 +271,7 @@
     "description": "【自拍】接口地址",
     "type": "string",
     "default": "",
-    "hint": "留空用【生图】接口地址；需要支持 /images/edits（edit 模式）或带 image_url 的 /images/generations。生图协议选了 ComfyUI 时，这里必须单独指向云端，否则自拍整体停用。"
+    "hint": "留空用【生图】接口地址。怎么打这个地址由「生图·接口形状」决定：grok/openai/relay 走 /images/edits（grok 只收 JSON + image:{url}），generation 走带图片字段的 /images/generations，wan 走阿里百炼原生端点。生图协议选了 ComfyUI 时，这里必须单独指向云端，否则自拍整体停用。"
   },
   "selfie_key": {
     "description": "【自拍】接口密钥",
@@ -286,40 +286,11 @@
     "default": "",
     "hint": "留空用【生图】模型名列表，按顺序降级。"
   },
-  "selfie_mode": {
-    "description": "【自拍】接口模式",
-    "type": "string",
-    "default": "edit",
-    "options": [
-      "edit",
-      "generation",
-      "native"
-    ],
-    "hint": "edit = /images/edits multipart；generation = OpenAI /images/generations 带 image_url；native = 阿里百炼万相原生 multimodal-generation（data URL）。"
-  },
-  "selfie_edit_json": {
-    "description": "【自拍】编辑接口直接发 JSON",
-    "type": "bool",
-    "default": false,
-    "hint": "edit 模式默认发 multipart（OpenAI 原生 /images/edits 只认这个）。有的中转站/上游只认 application/json，multipart 会回 415/502；打开后改发 JSON，参考图放在 selfie_image_field 指的那个字段里。关着时失败也会按错误提示自动兜底一次 JSON。"
-  },
-  "selfie_native_url": {
-    "description": "【自拍】万相原生接口地址（native 模式）",
-    "type": "string",
-    "default": "",
-    "hint": "留空从自拍接口地址的 origin 拼 /api/v1/services/aigc/multimodal-generation/generation；也可直接填完整 URL。"
-  },
-  "selfie_image_field": {
-    "description": "【自拍】generation 模式的图片字段",
-    "type": "string",
-    "default": "image_url",
-    "hint": "常用 image_url；有的中转站要 image。仅 generation 模式生效。"
-  },
   "selfie_size": {
     "description": "【自拍】尺寸",
     "type": "string",
     "default": "",
-    "hint": "留空跟随【生图】出图尺寸；两个都留空＝不发尺寸（云端默认方形）。自拍用方图或竖图更像手机。"
+    "hint": "留空跟随【生图】出图尺寸；两个都留空＝不发尺寸（云端默认方形）。自拍用方图或竖图更像手机。接口形状是 grok 时这里还能写 3:4（比例）或 2k（分辨率）；注意单张参考图的编辑比例跟随参考图本身，想固定竖构图就把参考图裁成 3:4 再上传。"
   },
   "proactive_enabled": {
     "description": "【主动消息】主动发旅行事件",
@@ -359,7 +330,7 @@
       "always",
       "probability"
     ],
-    "hint": "always = 每条主动汇报都生成一张自拍；probability = 按概率。配图和 /journey_photo 用同一套场景提示词（含画面风格）+ 生图提示词模板，需要打开自拍开关；失败只发文字。"
+    "hint": "always = 每条主动汇报都配一张图；probability = 按概率。配图和 /journey_photo 用同一套场景描述（含画面风格）+ 统一提示词模板。**不必开自拍**：开着「生图必须含自拍」出带她的自拍，关着出她眼前的景（空镜）；失败只发文字。"
   },
   "report_image_probability": {
     "description": "【主动消息】汇报配图概率",
@@ -449,6 +420,6 @@
     "description": "【高级】额外引擎配置（JSON，谨慎使用）",
     "type": "text",
     "default": "",
-    "hint": "只用于给上游新增字段兜底，会原样写进 engine-config.json 并覆盖上面的映射；密钥请用各组的专门字段，不要放这里；字段写错可能让引擎行为异常。示例：{\"someNewField\": 123}"
+    "hint": "只用于给上游或套壳新增字段兜底，会原样写进 engine-config.json 并覆盖上面的映射；密钥请用各组的专门字段，不要放这里；字段写错可能让引擎行为异常。示例：{\"someNewField\": 123}。被合并掉的选项这里还能用：Grok 想钉质量填 {\"imageQuality\":\"medium\"}（low/medium，留空＝默认 auto，编辑请求上就是 medium）；想覆盖万相原生端点（旧 selfie_native_url）填 {\"selfieNativeUrl\":\"https://…\"}；中转站要别的参考图字段名（旧 selfie_image_field）填 {\"selfieImageField\":\"image\"}。"
   }
 }

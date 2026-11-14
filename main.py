@@ -39,7 +39,9 @@ except Exception:  # pragma: no cover - 老版本兜底
 from .access import access_allowed
 from .bridge import BridgeError, RAW_DIR, SidecarBridge, UPDATER
 from .config_map import write_engine_config
-from .defaults import DEFAULT_IMAGE_PROMPT, DEFAULT_SCENE_PROMPT, LEGACY_SELFIE_PROMPT
+from .defaults import (
+    DEFAULT_IMAGE_PROMPT, DEFAULT_SCENE_PROMPT, is_builtin_prompt,
+)
 from .diary_view import clock_minutes, parse_write_time, plain_text, read_diary_entries
 from .event_pump import EventPump
 from .reset import clear_memory_dir
@@ -58,6 +60,20 @@ _FEATURE_MIN_RAW: dict[str, tuple[str, str]] = {
     "back": ("叫她回来（/journey_back）", "0.5.19"),
     # 0.8.5：journey_photo 的 subject 六题材
     "photo_subject": ("带题材的拍照（/journey_photo …）", "0.8.5"),
+    # 1.0.7：journey_photo 的 focus（她自己补一句怎么拍）
+    "photo_focus": ("拍照带上「怎么拍」那句（/journey_photo …）", "1.0.7"),
+    # 1.0.9：journey_photo 的 describe（她自己写画面里有什么）
+    "photo_describe": ("拍照带上「画面里是什么」那句（/journey_photo …）", "1.0.9"),
+    # 1.0.6：journey_plan_change，改今天还没逛到的那一格
+    "plan_change": ("改今天的行程（/journey_change …）", "1.0.6"),
+    # 1.0.10：journey_set_slot，改今天某一格
+    "set_slot": ("改今天某一格（/journey_slot …）", "1.0.10"),
+    # 1.6.18：journey_eat，真改日程 + 高德查实店名
+    "eat": ("点名要吃某一样（/journey_eat …）", "1.6.18"),
+    # 1.2.x（Discussion #586，2026-11-11）：mates 面板 = 快照里的「路上遇见的人」
+    "mates": ("看她记得的同行的人（/journey_mates）", "1.2.2"),
+    # 1.8.0：journey_signpost，在这座城留一句给后来的人（需要碰面服务器）
+    "signpost": ("在这座城留一句路标（/journey_signpost …）", "1.8.0"),
 }
 
 # 功能 → sidecar /api/health 里 capabilities() 的实测键名（adapter/bridge.ts）。
@@ -67,7 +83,17 @@ _FEATURE_CAP_KEY: dict[str, str] = {
     "ask": "answerAsk",
     "back": "returnHome",
     "photo_subject": "photoSubject",
+    "photo_focus": "photoFocus",
+    "photo_describe": "photoDescribe",
+    "plan_change": "planChange",
+    "set_slot": "setSlot",
+    "eat": "eat",
+    "mates": "matesPanel",
+    "signpost": "signpost",
 }
+
+# 「哪一顿」的说法。`journey_eat` 的 `time` 认这些，也认钟点；留空 = 上游按她当地时间落在哪一餐。
+_MEAL_WORDS = frozenset({"早饭", "早餐", "午饭", "中餐", "晚饭", "晚餐", "宵夜", "夜宵"})
 
 
 class WorldJourneyPlugin(Star):
@@ -76,8 +102,6 @@ class WorldJourneyPlugin(Star):
         self.context = context
         self._config_obj = config
         self.cfg: dict[str, Any] = config
-        self._normalize_image_prompt()
-        self._normalize_image_model()
         self.plugin_dir = Path(__file__).resolve().parent
         try:
             self.data_dir = Path(StarTools.get_data_dir(PLUGIN_NAME))
@@ -86,6 +110,11 @@ class WorldJourneyPlugin(Star):
         self.data_dir.mkdir(parents=True, exist_ok=True)
         self.engine_dir = self.data_dir / "engine"
         self.engine_dir.mkdir(parents=True, exist_ok=True)
+        # 配置迁移放在数据目录之后：丢掉的旧模板要能备份到 data_dir（见 _backup_legacy_prompt）。
+        self._normalize_image_prompt()
+        self._normalize_image_model()
+        self._normalize_image_shape()
+        self._normalize_image_compat()
         self.state = self._load_state()
         self.bridge = SidecarBridge(data_dir=self.data_dir, config=self.cfg, log=logger)
         self.pump: EventPump | None = None
@@ -102,39 +131,102 @@ class WorldJourneyPlugin(Star):
         self._upstream_hint = ""
 
     def _normalize_image_prompt(self) -> None:
-        """把提示词模板迁到「生图提示词模板」，并给空镜模板回填默认值。
+        """两个出镜模板字段合并成一个「统一提示词模板」，并把默认提示词**填进配置**。
 
-        旧的 `selfie_prompt` 有三种来历，处理不一样，**不能一律覆盖**：
+        合并前有两个字段：`image_prompt_template`（面板默认值就是那段通用模板）和
+        旧的 `selfie_prompt`。前者会被默认值和历次迁移**写进**用户配置，于是字段几乎永远
+        非空 —— 谁真的写过自己的模板从此分不清。判据 `is_builtin_prompt` 解决这件事
+        （空串、或正好等于我们自己写的某份内置默认，都算「用户没写过」），所以面板上
+        现在可以放心地把默认文本直接摆出来：看到的就是要发出去的那段，想改就改。
 
-        - 空的：新字段直接回填内置默认；
-        - 填的正好是旧版默认模板：等于用户从没改过，换成新的画风跟随模板，并清空旧字段；
-        - 用户自己改过：新字段留空，运行期回退读旧字段，一个字都不动他的内容。
+        迁移规则：
 
-        旧字段里那句「真实手机自拍质感」是「画面风格」失效的直接原因之一，
-        但它是用户写的，只能由他自己改 —— 所以这里识别并原样保留，不冒充用户意图。
+        - 两处都没写过自己的内容（空 / 等于任一内置默认）→ **把通用内置默认填进统一模板**；
+          唯一的例外是模型名含 grok/imagine 时，运行期会改用「编辑型」那份默认模板
+          （`isBuiltInTemplate` 认得出这段是我们填的，不是用户内容）；
+        - 只有旧 `selfie_prompt` 写过 → **把用户填的那份搬进统一模板**（他填的就是统一模板）；
+        - 统一模板写过 → 保留它。两处都写过且不等于同一份时只能取一个：
+          以当前生效的统一模板为准，旧那份清空并**全文备份**到 `template_backup/`，
+          日志给路径 —— 不静默丢用户内容。
+
+        空镜模板同理：没写过就填内置默认（末尾那句「画面里没有人物」是纪律，别删）。
         """
         changed = False
         fresh = str(self.cfg.get("image_prompt_template") or "").strip()
         legacy = str(self.cfg.get("selfie_prompt") or "").strip()
-        if not fresh and (not legacy or legacy == LEGACY_SELFIE_PROMPT.strip()):
-            self.cfg["image_prompt_template"] = DEFAULT_IMAGE_PROMPT
-            if legacy:
-                self.cfg["selfie_prompt"] = ""
+        fresh_ours = is_builtin_prompt(fresh)
+        legacy_ours = is_builtin_prompt(legacy)
+        if fresh_ours and legacy_ours:
+            target = DEFAULT_IMAGE_PROMPT
+        elif fresh_ours:
+            target = legacy
+            logger.info("[world-journey] 「自拍提示词模板（旧字段）」已合并进「统一提示词模板」，"
+                        "你填的内容原样搬过去了。")
+        else:
+            target = fresh
+            if not legacy_ours and legacy != fresh:
+                path = self._backup_legacy_prompt(legacy)
+                logger.warning(
+                    "[world-journey] 统一模板和旧的 selfie_prompt 都被改过，两处只能留一个："
+                    "保留了当前生效的统一模板，旧那份已从配置清空。"
+                    "%s旧内容开头：%s…",
+                    f"全文已备份到 {path}；" if path else "",
+                    legacy[:40],
+                )
+        if self.cfg.get("image_prompt_template") != target:
+            self.cfg["image_prompt_template"] = target
             changed = True
-        if not str(self.cfg.get("image_prompt_scene_template") or "").strip():
+        if legacy:
+            self.cfg["selfie_prompt"] = ""
+            changed = True
+        scene = str(self.cfg.get("image_prompt_scene_template") or "")
+        if is_builtin_prompt(scene) and self.cfg.get("image_prompt_scene_template") != DEFAULT_SCENE_PROMPT:
             self.cfg["image_prompt_scene_template"] = DEFAULT_SCENE_PROMPT
             changed = True
         if changed:
             with contextlib.suppress(Exception):
                 self._config_obj.save_config()
 
+    def _backup_legacy_prompt(self, legacy: str) -> str:
+        """把「两处都填过、只能留一个」时被丢掉的那份旧模板备份到数据目录。
+
+        为什么不只留日志：日志只容得下开头四十来字，而那是用户手写的整段提示词 ——
+        合并选项是壳层做的事，不该顺手删掉用户的内容。备份写不进磁盘也不影响迁移
+        （写失败就只留日志，不能让备份失败卡住插件启动）。
+        """
+        data_dir = getattr(self, "data_dir", None)
+        if data_dir is None or not str(legacy).strip():
+            return ""
+        try:
+            folder = Path(data_dir) / "template_backup"
+            folder.mkdir(parents=True, exist_ok=True)
+            stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+            path = folder / f"selfie_prompt-{stamp}.txt"
+            path.write_text(
+                "从配置项 selfie_prompt 备份出来的原文（它已被合并进「统一提示词模板」并清空）。\n"
+                "想继续用这份，把下面这段整段粘进 image_prompt_template 即可。\n"
+                + "-" * 40
+                + "\n"
+                + str(legacy),
+                encoding="utf-8",
+            )
+            return str(path)
+        except Exception as exc:
+            logger.warning("[world-journey] 旧模板备份没写成功（不影响迁移）：%s", exc)
+            return ""
+
     def _template_source(self) -> str:
         """当前出镜模板实际取自哪一处 —— 给 /journey_debug 用，画风不对时先看到这行。"""
-        if str(self.cfg.get("image_prompt_template") or "").strip():
-            return "生图提示词模板"
-        if str(self.cfg.get("selfie_prompt") or "").strip():
-            return "自拍提示词模板（旧字段）"
-        return "内置默认"
+        fresh = str(self.cfg.get("image_prompt_template") or "").strip()
+        if fresh and not is_builtin_prompt(fresh):
+            return "统一提示词模板（用户填写）"
+        legacy = str(self.cfg.get("selfie_prompt") or "").strip()
+        if legacy and not is_builtin_prompt(legacy):
+            return "旧 selfie_prompt（兼容读取，待合并）"
+        shape = str(self.cfg.get("image_shape") or "").strip().lower()
+        if shape == "grok":
+            return "内置默认（Grok 编辑型）"
+        return "内置默认（通用）"
 
     def _normalize_image_model(self) -> None:
         """老版本把「生图模型名」存成单个字符串；列表控件要数组，迁移一次并写回。
@@ -147,6 +239,76 @@ class WorldJourneyPlugin(Star):
             return
         models = [part.strip() for part in re.split(r"[\n,，;；]+", current) if part.strip()]
         self.cfg["image_model"] = models
+        with contextlib.suppress(Exception):
+            self._config_obj.save_config()
+
+    def _normalize_image_shape(self) -> None:
+        """把「接口形状」合并掉的四个旧字段从配置里清掉（面板上已经没有这一项了）。
+
+        形状现在固定 auto：地址 + 模型名足够认得出该用哪种写法（实测中转站上按模型名
+        认的都对）。旧四键在 TS 里的优先级**高于**模型名猜测，留着它们就等于让 auto 失效，
+        所以这里不是「折算成新键」，而是直接清空。
+
+        两处例外只提示不删：`selfie_image_field` 填过非默认字段名、`selfie_native_url`
+        填过完整端点 —— 那是有人真的在用它。既然面板没了、也不再映射进引擎，
+        要继续生效得改走 `extra_config`（提示里写清楚）。
+        """
+        changed = False
+        legacy_mode = str(self.cfg.get("selfie_mode") or "").strip()
+        legacy_json = self.cfg.get("selfie_edit_json")
+        legacy_field = str(self.cfg.get("selfie_image_field") or "").strip()
+        legacy_native = str(self.cfg.get("selfie_native_url") or "").strip()
+        if legacy_mode or legacy_json or legacy_field or legacy_native:
+            logger.info(
+                "[world-journey] 「自拍·接口模式」等四个旧字段已随「接口形状」一起退场，"
+                "形状固定 auto（按模型名认：含 grok→grok、gpt-image→openai）。"
+                "旧值：mode=%s edit_json=%s image_field=%s native_url=%s",
+                legacy_mode or "（空）", bool(legacy_json), legacy_field or "（空）",
+                "已填" if legacy_native else "（空）",
+            )
+        if legacy_field and legacy_field != "image_url":
+            logger.warning(
+                "[world-journey] 你填过参考图字段名 %s；面板和引擎都不再认这一项，"
+                "要继续用请在 extra_config 里写 {\"selfieImageField\": \"%s\"}。",
+                legacy_field, legacy_field,
+            )
+        if legacy_native:
+            logger.warning(
+                "[world-journey] 你填过万相原生端点；要继续用请在 extra_config 里写 "
+                "{\"selfieNativeUrl\": \"%s\"}。", legacy_native,
+            )
+        for key, blank in (("selfie_mode", ""), ("selfie_edit_json", False),
+                           ("selfie_image_field", ""), ("selfie_native_url", ""),
+                           # 形状固定 auto 之后 `image_shape` 已经不再映射；留着只会在
+                           # 配置文件里立一个看着像开关、其实没人读的死键。
+                           ("image_shape", "")):
+            if key in self.cfg and self.cfg[key] != blank:
+                self.cfg[key] = blank
+                changed = True
+        if changed:
+            with contextlib.suppress(Exception):
+                self._config_obj.save_config()
+
+    def _normalize_image_compat(self) -> None:
+        """「不发 size」「不发 response_format」两个开关并成一个「请求字段兼容」。
+
+        这两个开关用法完全一样（按报错只关对应那一个），并成一个下拉之后面板少一行、
+        语义没变宽 —— 引擎侧仍然是两个 bool（config_map.py 展开），TS 一行都不用改。
+        """
+        no_size = self.cfg.get("image_no_size") is True
+        no_format = self.cfg.get("image_no_response_format") is True
+        if not no_size and not no_format:
+            return
+        folded = "both" if (no_size and no_format) else ("no_size" if no_size else "no_format")
+        current = str(self.cfg.get("image_compat") or "").strip().lower()
+        if current in ("", "none"):
+            self.cfg["image_compat"] = folded
+        self.cfg["image_no_size"] = False
+        self.cfg["image_no_response_format"] = False
+        logger.info(
+            "[world-journey] 「不发 size」「不发 response_format」已合并成「生图·请求字段兼容」→ %s。",
+            folded,
+        )
         with contextlib.suppress(Exception):
             self._config_obj.save_config()
 
@@ -364,12 +526,13 @@ class WorldJourneyPlugin(Star):
         """主动汇报的配图。
 
         提示词由 sidecar 用**和 /journey_photo 同一套**场景描述生成（含「画面风格」），
-        这里只决定要不要配、以及概率。`journey.photo` 事件本身已经带照片，
-        不再叠一张；没开自拍时也不配图 —— 保持原来的成本上限。
+        这里只决定要不要配、以及概率。`journey.photo` 事件本身已经带照片，不再叠一张。
+
+        **配图不要求开自拍**：开着 `selfie_enabled` 出带她的自拍，关着出她眼前的景（空镜）。
+        以前关着自拍就完全不配图，于是「不想每句话都塞一张自拍、但想配一张风景」做不到；
+        现在这一档由 `report_image_mode` 自己决定，成本差异写在配置说明里。
         """
         if str(event.get("type") or "") == "journey.photo":
-            return None
-        if not self.cfg.get("selfie_enabled"):
             return None
         mode = str(self.cfg.get("report_image_mode") or "off").lower()
         if mode == "off":
@@ -873,6 +1036,9 @@ class WorldJourneyPlugin(Star):
         "no": "journey_no",
         "back": "journey_back",
         "photo": "journey_photo",
+        "eat": "journey_eat",
+        "signpost": "journey_signpost",
+        "mates": "journey_mates",
         "sync": "journey_sync",
         "debug": "journey_debug",
         "reset": "journey_reset",
@@ -922,11 +1088,15 @@ class WorldJourneyPlugin(Star):
             "/journey_yes（别名 /点头；/jy yes）　答应她正在等的那张卡片（出门/接邀约）[管理员]",
             "/journey_no（别名 /摇头；/jy no）　这次先不 [管理员]",
             "/journey_back（别名 /叫她回来；/jy back）　这一趟不等了，让她回家 [管理员]",
-            "/journey_photo [题材]（别名 /旅行照片；/jy photo …）　现在拍一张，出图后自动发；题材如 晚饭/街景/星空/节日/特写",
+            "/journey_photo [题材|画面]（别名 /旅行照片；/jy photo …）　现在拍一张，出图后自动发；"
+            "题材如 晚饭/街景/星空/节日/特写，认不出题材就整句当「画面里有什么」交给她（≤60 字）",
             "/journey_diary [7|2026-11|2026-11-02]（/jy diary …）　读最近几天 / 某个月 / 某一天日记",
             "/journey_note [all|N]（别名 /旅行笔记；/jy note …）　读全部或最近 N 篇日记（默认 1）",
             "/journey_stats（别名 /旅行统计；/jy stats）　走了多少天、去过多少城、日记存在哪",
             "/journey_draw 成都 [理由]（/jy draw …）　记下想去的地方",
+            "/journey_eat 火锅 [晚饭|12:30]（别名 /去吃；/jy eat …）　特意去吃某一样：真改今天那一格，并去查真店名 [管理员]",
+            "/journey_signpost 一句话（别名 /留路标；/jy signpost …）　在这座城留一句给后来的人（≤40 字，需配碰面服务器）[管理员]",
+            "/journey_mates（别名 /路上的人；/jy mates）　她记得的同行过的桌宠：走过几次、上次哪天、她写的那句印象",
             "/journey_sync（/jy sync）　把她的钟拉回真实时间",
             "/journey_debug（/jy debug）　诊断：版本、sidecar、数据目录 [管理员]",
             "/journey_reset confirm（/jy reset confirm）　重置旅行数据 [管理员]",
@@ -1065,19 +1235,30 @@ class WorldJourneyPlugin(Star):
         tool_args: dict[str, str] | None = None
         if arg:
             subject = self._photo_subject(arg)
-            if not subject:
-                yield event.plain_result(
-                    f"认不出「{arg}」是哪种题材。可以试：/journey_photo 晚饭（吃的）、"
-                    "街景、星空 / 日出、节日 / 雪景、特写 / 车票，或不带参数拍脚下。"
-                )
-                return
-            tool_args = {"subject": subject}
-            # 拍照走后台任务，这里不为探测强起引擎：sidecar 没就绪时
-            # _require_raw 自动退回版本表兜底。
-            block = await self._require_raw("photo_subject")
-            if block:
-                yield event.plain_result(block)
-                return
+            if subject:
+                tool_args = {"subject": subject}
+                # 拍照走后台任务，这里不为探测强起引擎：sidecar 没就绪时
+                # _require_raw 自动退回版本表兜底。
+                block = await self._require_raw("photo_subject")
+                if block:
+                    yield event.plain_result(block)
+                    return
+            else:
+                # 认不出题材时不再回一句「不认识」就完事：上游 1.0.9 起 `journey_photo`
+                # 有 `describe` —— **她自己写画面里有什么**（≤60 字）。用户说「路灯下蹲着
+                # 一只猫」要的从来不是六个枚举之一，硬套题材反而把话头掐了。
+                # 上游 1.6.18 还要求这一句写英文（模型认得更准），但中文照样出图，
+                # 所以这里原样传，不替用户翻译、也不编内容。
+                describe = arg[:60]
+                block = await self._require_raw("photo_describe")
+                if block:
+                    # 旧上游没有 describe：退回原来的说法，告诉他只认这六档题材。
+                    yield event.plain_result(
+                        f"认不出「{arg}」是哪种题材。可以试：/journey_photo 晚饭（吃的）、"
+                        "街景、星空 / 日出、节日 / 雪景、特写 / 车票，或不带参数拍脚下。"
+                    )
+                    return
+                tool_args = {"describe": describe}
         if self._photo_task is not None and not self._photo_task.done():
             yield event.plain_result("上一张还在拍，等出图或超时后再试。")
             return
@@ -1249,6 +1430,128 @@ class WorldJourneyPlugin(Star):
             return
         yield event.plain_result(str(result.get("text") or "记下了。"))
 
+    @filter.command("journey_eat", alias={"去吃"})
+    async def journey_eat(self, event: AstrMessageEvent):
+        """点名要吃某一样，并真的改今天那一格：/journey_eat 火锅、/journey_eat 螺蛳粉 晚饭。"""
+        if not self._access_ok(event):
+            self._deny_access(event)
+            return
+        if not self._can_control(event):
+            yield event.plain_result("这个操作需要管理员；可以在插件配置里关掉 admin_only_controls。")
+            return
+        arg = self._command_arg(event).strip()
+        if not arg:
+            yield event.plain_result("用法：/journey_eat 火锅（可以补一句 早饭/午饭/晚饭/宵夜 或 12:30）")
+            return
+        block = await self._require_raw("eat")
+        if block:
+            yield event.plain_result(block)
+            return
+        # 末尾那一段如果是「哪一顿」就拆出来当 time，剩下的是菜名。
+        # 上游只认菜或一类食物（`dish`），**店名它自己去高德查**：查不到会明说「别报店名」，
+        # 所以这里不替她编一个，参数也原样交下去。
+        dish, eat_time = self._split_meal(arg)
+        tool_args: dict[str, str] = {"dish": dish}
+        if eat_time:
+            tool_args["time"] = eat_time
+        try:
+            await self._ensure_ready()
+            result = await self.bridge.call_tool("journey_eat", tool_args)
+        except Exception as exc:
+            yield event.plain_result(f"那顿没改成：{exc}")
+            return
+        text = str(result.get("text") or "")
+        yield event.plain_result(("⚠ " + text) if result.get("isError") else (text or "记下了。"))
+
+    @filter.command("journey_signpost", alias={"留路标"})
+    async def journey_signpost(self, event: AstrMessageEvent):
+        """在这座城留一句给后来的人：/journey_signpost 出站左转那家面馆值得吃。"""
+        if not self._access_ok(event):
+            self._deny_access(event)
+            return
+        if not self._can_control(event):
+            yield event.plain_result("这个操作要发到公共碰面服务器，需要管理员。")
+            return
+        arg = self._command_arg(event).strip()
+        if not arg:
+            yield event.plain_result("用法：/journey_signpost 一句话（不超过 40 字，别带链接）")
+            return
+        block = await self._require_raw("signpost")
+        if block:
+            yield event.plain_result(block)
+            return
+        if not str(self.cfg.get("meet_url") or "").strip():
+            yield event.plain_result(
+                "路标存在碰面服务器上，现在没配地址，发不出去。"
+                "在插件配置里填「碰面服务器地址」（例如 https://cooppetsjourney.top）再发一次。"
+            )
+            return
+        if len(arg) > 40:
+            yield event.plain_result(f"路标最多 40 字，现在 {len(arg)} 字。缩一下再发：{arg[:40]}")
+            return
+        try:
+            await self._ensure_ready()
+            result = await self.bridge.call_tool("journey_signpost", {"text": arg})
+        except Exception as exc:
+            yield event.plain_result(f"没留成：{exc}")
+            return
+        text = str(result.get("text") or "")
+        # 失败原因照上游原话转（它已经分了超时/DNS/被拒几种），不要再自己补一句推断。
+        yield event.plain_result(("⚠ " + text) if result.get("isError") else (text or "留下了。"))
+
+    @filter.command("journey_mates", alias={"路上的人"})
+    async def journey_mates(self, event: AstrMessageEvent):
+        """她记得的同行过的桌宠：走过几次、上次哪天、她怎么写那个人。"""
+        if not self._access_ok(event):
+            self._deny_access(event)
+            return
+        block = await self._require_raw("mates")
+        if block:
+            yield event.plain_result(block)
+            return
+        try:
+            await self._ensure_ready()
+            snap = await self.bridge.status()
+        except Exception as exc:
+            yield event.plain_result(f"读不出来：{exc}")
+            return
+        mates = snap.get("mates") if isinstance(snap.get("mates"), list) else []
+        if not mates:
+            yield event.plain_result(
+                "她还没记住谁。同行过的人才会进这本记忆 —— "
+                "配上「碰面服务器地址」，她才能在同城看见别人、约着一起走一段。"
+            )
+            return
+        lines = [f"她记得 {len(mates)} 只一起走过的鱼："]
+        for mate in mates[:10]:
+            if not isinstance(mate, dict):
+                continue
+            name = str(mate.get("name") or "（没名字）")
+            times = mate.get("times")
+            last = str(mate.get("last") or "")
+            impression = str(mate.get("impression") or "").strip()
+            head = f"· {name}"
+            if isinstance(times, (int, float)):
+                head += f"：一起走过 {int(times)} 次"
+            if last:
+                head += f"，上次 {last}"
+            lines.append(head)
+            if impression:
+                lines.append(f"  她写：{impression}")
+        if len(mates) > 10:
+            lines.append(f"……还有 {len(mates) - 10} 位。")
+        yield event.plain_result("\n".join(lines))
+
+    @staticmethod
+    def _split_meal(arg: str) -> tuple[str, str]:
+        """把「螺蛳粉 晚饭」拆成菜名 + 哪一顿；没有哪一顿就交空串让上游按当地时刻判。"""
+        parts = arg.rsplit(maxsplit=1)
+        if len(parts) == 2:
+            tail = parts[1].strip()
+            if tail in _MEAL_WORDS or re.fullmatch(r"([01]?\d|2[0-3])[:：]?[0-5]?\d?", tail):
+                return parts[0].strip(), tail
+        return arg, ""
+
     @filter.command("journey_sync")
     async def journey_sync(self, event: AstrMessageEvent):
         """把她的钟拉回真实时间（需要控制权限）。"""
@@ -1286,6 +1589,11 @@ class WorldJourneyPlugin(Star):
             f"最后会话：{self.state.get('last_umo') or '（无）'}",
             f"主动消息：{'开' if self.cfg.get('proactive_enabled') else '关'}",
             f"生图画风：{self.cfg.get('image_style') or '（留空=真实旅行照片）'}",
+            f"生图形状：{self.cfg.get('image_shape') or 'auto（固定，面板已去掉这一项）'}"
+            "（按模型名认：含 grok/imagine→grok、gpt-image/dall-e→openai；"
+            "降级链里每个模型各认一次，实际用了哪个见下面 sidecar 输出那行；"
+            "要钉死某种方言用 extra_config 的 imageShape）",
+            f"字段兼容：{self.cfg.get('image_compat') or 'none'}",
             f"提示词模板：{self._template_source()}",
             f"空镜套模板：{'开' if self.cfg.get('image_prompt_for_scene', True) else '关'}",
             f"汇报配图：{self.cfg.get('report_image_mode') or 'off'}",

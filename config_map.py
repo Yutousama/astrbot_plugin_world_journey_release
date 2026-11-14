@@ -28,12 +28,23 @@ FIELD_MAP: dict[str, str] = {
     "has_license": "hasLicense",
     "meet_url": "meetUrl",
     "memory_dir": "memoryDir",
+    # 1.1.0「车费桥」的三个开关**已从面板去掉**（AstrBot 场景没有写 `ride-pending/` 的邻居扩展）。
+    # 上游那三个默认是 true，所以不能「不映射就完事」—— 那样她会因为读到一份陈旧的桥文件，
+    # 在日记里写上一段谁都没叫过的车。引擎侧固定 False，见 _force_panel_dropped_defaults()。
     "amap_key": "amapKey",
     "image_api": "imageApi",
     "image_style": "imageStyle",
     "image_key": "imageKey",
     # 0.6–0.8 的上游出图链路：协议选择、ComfyUI 工作流、负向提示词、超时、人物、尺寸、水印、目录。
     "image_protocol": "imageProtocol",
+    # 「接口形状」也固定 auto、面板项已去掉：地址/模型名足够认得出该用哪种写法
+    # （实测中转站上按模型名认的都对）。真要钉死某种方言，走 extra_config 的 imageShape。
+    # 旧的 selfie_mode / selfie_edit_json / selfie_image_field / selfie_native_url **不再映射**：
+    # 它们在 TS 里的优先级高于模型名猜测，留着只会让 auto 失效；main.py 的迁移会把它们清掉。
+    # 1.7.1 云端服务商预设（doubao/openai 一次填三样）已从面板去掉：地址、模型、尺寸一律自己填。
+    # 上游 `imagePreset` 的默认本来就是 custom，不映射即等于 custom，不需要额外兜底。
+    # 1.6.x 极简提示词：大模型认得这地方时砍掉城市锚点长句。填了反而画歪的人靠这个救。
+    "image_minimal": "imageMinimal",
     "image_workflow": "imageWorkflow",
     "image_prompt_node": "imagePromptNode",
     "comfy_negative": "comfyNegative",
@@ -42,12 +53,16 @@ FIELD_MAP: dict[str, str] = {
     "image_cast": "imageCast",
     "image_size": "imageSize",
     "image_watermark": "imageWatermark",
-    # 请求形状兼容开关：有些上游不认 response_format / size，带上就 400。
+    # 请求字段兼容：面板上是一个 image_compat（none/no_size/no_format/both），
+    # 引擎侧仍是两个 bool —— 展开在下面 _migrate_image_compat() 里做，TS 侧不用改。
+    "image_compat": "imageCompat",
+    # 旧的两个开关：面板已经没有了，映射留着只为兼容还没迁移的配置。
     "image_no_response_format": "imageNoResponseFormat",
     "image_no_size": "imageNoSize",
     "photo_dir": "photoDir",
-    # 生图提示词模板：新字段（出镜自拍 / 空镜各一套）+ 是否让模板也接管空镜。
-    # 「新字段留空时回退旧 selfie_prompt」只在 adapter/bridge.ts 一处实现，这里不重复。
+    # 生图提示词模板：面板上只剩「统一模板」+「空镜模板」两项（旧的 selfie_prompt 已合并）。
+    # 「统一模板留空时回退旧 selfie_prompt」只在 adapter/bridge.ts 一处实现，这里不重复；
+    # selfie_prompt 继续映射只为**没跑过迁移**的实例（迁移会把用户填的那份搬进统一模板）。
     "image_prompt_template": "imagePromptTemplate",
     "image_prompt_scene_template": "imagePromptSceneTemplate",
     "image_prompt_for_scene": "imagePromptForScene",
@@ -60,11 +75,19 @@ FIELD_MAP: dict[str, str] = {
     "selfie_api": "selfieApi",
     "selfie_key": "selfieKey",
     "selfie_model": "selfieModel",
-    "selfie_mode": "selfieMode",
-    "selfie_edit_json": "selfieEditJson",
-    "selfie_native_url": "selfieNativeUrl",
-    "selfie_image_field": "selfieImageField",
+    # 「接口形状」合并掉的旧四键（selfie_mode / selfie_edit_json / selfie_native_url /
+    # selfie_image_field）**不再映射**：它们在 TS 里优先级高于模型名猜测，映射着就等于
+    # 让固定 auto 失效。main.py 的迁移会把它们从配置里清掉；要覆盖就写 extra_config。
     "selfie_size": "selfieSize",
+}
+
+# 面板去掉的项 → 引擎侧必须固定成的值。不列在这里的（image_preset、image_shape）
+# 上游默认就是我们要的那一个，不映射即可。
+PANEL_DROPPED_ENGINE_DEFAULTS: dict[str, Any] = {
+    # 车费桥：上游默认 true，AstrBot 没有配套打车扩展 → 固定关。
+    "bridgeSpend": False,
+    "bridgeDiary": False,
+    "bridgeLive": False,
 }
 
 # 新版 schema 的默认周数（≈ 旧「6 个月」）。迁移只在用户没动过新键时生效。
@@ -73,6 +96,14 @@ _MONTHS_TO_WEEKS = 4.345
 
 # 参考图超过这个大小就压一份再交给 sidecar。
 # 3 MB 的 PNG base64 后约 3.85 MB，上游会直接 502，或者干脆把图丢掉只按文字画。
+# 「请求字段兼容」这一个面板值展开成引擎侧的两个开关：(不发 size, 不发 response_format)。
+COMPAT_FLAGS: dict[str, tuple[bool, bool]] = {
+    "none": (False, False),
+    "no_size": (True, False),
+    "no_format": (False, True),
+    "both": (True, True),
+}
+
 MAX_REFERENCE_BYTES = 600_000
 MAX_REFERENCE_SIDE = 1024
 REFERENCE_JPEG_QUALITY = 82
@@ -92,6 +123,10 @@ def build_engine_config(
             engine[engine_key] = config[plugin_key]
 
     _migrate_max_trip(config, engine, log)
+    _migrate_image_compat(config, engine, log)
+    # 面板去掉的项在引擎侧固定住（extra_config 之后仍可覆盖，见下面）。
+    for key, value in PANEL_DROPPED_ENGINE_DEFAULTS.items():
+        engine.setdefault(key, value)
 
     extra = config.get("extra_config") or ""
     if isinstance(extra, dict):
@@ -193,6 +228,31 @@ def _migrate_max_trip(config: dict[str, Any], engine: dict[str, Any], log: Any =
             "以后请直接配 max_trip_weeks。",
             months, converted,
         )
+
+
+def _migrate_image_compat(config: dict[str, Any], engine: dict[str, Any], log: Any = None) -> None:
+    """面板上的一个 `image_compat` 展开成引擎的两个 bool。
+
+    判据很简单：**面板里有这个键就以它为准**（包括 `none`，意思是「两个字段都照常发」）；
+    完全没有这个键（老配置还没被 main.py 迁移过）时，不动 FIELD_MAP 折进来的旧 bool，
+    保持用户原来的行为 —— 合并选项不该让谁的设置静默失效。
+
+    认不出的值按没填处理并 warn 一句：这字段是拿来「按报错只关一个」的，
+    猜错方向比不猜更气人。
+    """
+    if "image_compat" not in config or config["image_compat"] is None:
+        return
+    value = str(config["image_compat"]).strip().lower()
+    if value not in COMPAT_FLAGS:
+        if callable(getattr(log, "warning", None)):
+            log.warning(
+                "[world-journey] 「生图·请求字段兼容」的值 %s 认不出来，按 none 处理（两个字段都照常发）。",
+                value or "（空）",
+            )
+        return
+    drop_size, drop_format = COMPAT_FLAGS[value]
+    engine["imageNoSize"] = drop_size
+    engine["imageNoResponseFormat"] = drop_format
 
 
 def _resolve_references(value: Any, base_dir: Path, log: Any = None, shrink: bool = True) -> list[str]:
