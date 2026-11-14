@@ -560,25 +560,40 @@ class WorldJourneyPlugin(Star):
         return None, f"（{lead}，生图没成功：{self._compact_image_reason(reason)}）"
 
     @staticmethod
-    def _compact_image_reason(reason: str) -> str:
+    def _clip(text: str, limit: int = 60) -> str:
+        """尾巴是塞在聊天文字后面的，超过一行就该去掉东西，而不是让用户读一坨。"""
+        clean = re.sub(r"\s+", " ", str(text or "")).strip()
+        return clean if len(clean) <= limit else clean[:limit].rstrip() + "…"
+
+    @classmethod
+    def _compact_image_reason(cls, reason: str) -> str:
         """把 sidecar 那句错误压成能塞进聊天的一小段。
 
-        原文常长这样：`自拍接口 HTTP 400：{"error":{"message":"images[].image_url is
-        required",...}}` —— 直接贴进聊天就是一坨 JSON。所以优先取 `message`，其次只留
-        `HTTP <码>`，都没有就清掉括号引号后截 60 字。
+        实测两种真实失败：
+        - 中转站不存在的模型：`HTTP 503：{"error":{"code":"model_not_found","message":
+          "No available channel for model xxx under group 管理员 (distributor)
+          (request id: 20261114…)","type":…}}` —— 光取 `message` 还是 180 字，
+          而且那句 `request id` 在聊天里毫无用处（要查号去看日志）；
+        - 端口不通：`gpt-image-1：fetch failed`。
+
+        所以：优先取 `message`，**剥掉 `(request id: …)`**，其次只留 `HTTP <码>`，
+        都没有就剥掉 `{}"[]` 后截断；最后统一压到 60 字。
         """
         text = str(reason or "").strip()
         if not text:
             return "接口没返回图片"
-        message = re.search(r'"message"\s*:\s*"([^"]{1,200})"', text)
+        message = re.search(r'"message"\s*:\s*"([^"]{1,400})"', text)
         status = re.search(r"HTTP\s+(\d{3})", text)
+        code = re.search(r'"code"\s*:\s*"([a-z0-9_]{2,40})"', text)
         if message:
-            core = message.group(1).strip()
-            return f"HTTP {status.group(1)}：{core}" if status else core
+            core = re.sub(r"\s*\(request id:[^)]*\)?\s*", " ", message.group(1))
+            core = re.sub(r"\s{2,}", " ", core).strip()
+            head = f"HTTP {status.group(1)}" if status else ""
+            tail = f"（{code.group(1)}）" if code and code.group(1) not in core else ""
+            return cls._clip(f"{head}：{core}{tail}" if head else f"{core}{tail}")
         if status:
-            return f"HTTP {status.group(1)}"
-        cleaned = re.sub(r"[{}\"\[\]]", "", text).strip()
-        return cleaned[:60] + ("…" if len(cleaned) > 60 else "")
+            return cls._clip(f"HTTP {status.group(1)}")
+        return cls._clip(re.sub(r"[{}\"\[\]]", "", text))
 
     # ---------------- 自动日记 ----------------
     def _diary_dirs(self, snap: dict[str, Any] | None = None) -> list[Path]:
