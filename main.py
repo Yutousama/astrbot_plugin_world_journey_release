@@ -44,6 +44,10 @@ from .defaults import (
 )
 from .diary_view import clock_minutes, parse_write_time, plain_text, read_diary_entries
 from .event_pump import EventPump
+from .profile_scope import (
+    AccessDecision, ProfileScope, decide_access, is_auto_profile, owner_ready,
+    target_allowed,
+)
 from .reset import clear_memory_dir
 from .upstream_version import downgrade_hint, newest_version, read_pkg_version, version_key
 
@@ -116,6 +120,13 @@ class WorldJourneyPlugin(Star):
         self._normalize_image_shape()
         self._normalize_image_compat()
         self.state = self._load_state()
+        # AstrBot 可能有多份「配置文件」（abconf），但本插件配置只有一份、sidecar 也只有一个。
+        # 因此一个进程只服务一份配置文件（owner）；归属判断全在 profile_scope 里，见 §隔离。
+        self.scope = ProfileScope(self.context, PLUGIN_NAME)
+        self._refresh_profile_choices()
+        self._warned: set[str] = set()
+        # bound_profile=auto 时只清一次记住的归属，避免每条消息都清一遍。
+        self._auto_owner_cleared = False
         self.bridge = SidecarBridge(data_dir=self.data_dir, config=self.cfg, log=logger)
         self.pump: EventPump | None = None
         self._tools: list[FunctionTool] = []
@@ -317,6 +328,33 @@ class WorldJourneyPlugin(Star):
         if not self._enabled:
             logger.info("[world-journey] 插件在配置里关闭，不启动 sidecar。")
             return
+        # 上游降级提示不依赖 sidecar，先查一遍；即使这次不启动也能在 /journey_debug 看到。
+        self._check_upstream_versions()
+        self._refresh_profile_choices()
+        self._apply_auto_owner()
+        ready, owner, reason = owner_ready(
+            self.scope, self.cfg, str(self.state.get("owner_profile") or "")
+        )
+        if not ready:
+            if reason == "no_owner":
+                logger.info(
+                    "[world-journey] 还没有确定这个旅行属于哪份 AstrBot 配置文件；"
+                    "等第一个会话后再启动 sidecar。想固定请在【基本】手动指定归属的 AstrBot 配置文件 "
+                    "(bound_profile)，或【主动消息】发给谁 (event_target)。"
+                )
+            elif reason == "owner_disabled":
+                logger.warning(
+                    "[world-journey] 归属配置文件「%s」的插件启用列表里没有 %s，插件保持停止。",
+                    self.scope.display_name(owner or ""), PLUGIN_NAME,
+                )
+            else:
+                available = "、".join(self.scope.available()) or "（读不到配置文件列表）"
+                logger.warning(
+                    "[world-journey] 配置文件归属无效（%s），插件保持停止；"
+                    "请检查 bound_profile / event_target。可填的配置文件：%s",
+                    reason, available,
+                )
+            return
         try:
             self._write_engine_config()
         except Exception as exc:
@@ -327,17 +365,15 @@ class WorldJourneyPlugin(Star):
         except Exception as exc:
             logger.error("[world-journey] sidecar 启动失败：%s", exc)
             return
-        self._start_pump()
-        self._start_diary_task()
-        self._check_upstream_versions()
         try:
             health = await self.bridge.health()
             logger.info(
-                "[world-journey] 就绪：上游 %s，地址 %s，工具 %s 个",
+                "[world-journey] 就绪：配置文件 %s，上游 %s，地址 %s，工具 %s 个",
+                self._owner_display() or owner or "?",
                 health.get("upstreamVersion"), self.bridge.base_url or "?", len(self._tools),
             )
         except Exception:
-            logger.info("[world-journey] 就绪。")
+            logger.info("[world-journey] 就绪（配置文件 %s）。", self._owner_display() or owner or "?")
 
     async def terminate(self) -> None:
         await self._stop_diary_task()
@@ -355,17 +391,156 @@ class WorldJourneyPlugin(Star):
     def _enabled(self) -> bool:
         return bool(self.cfg.get("enabled", True))
 
+    # ---------------- 配置文件归属 ----------------
+    def _refresh_profile_choices(self) -> None:
+        """把当前 AstrBot 的配置文件列表注入 `bound_profile` 的下拉 options。
+
+        AstrBot 没有「配置文件」专用选择控件，但 string + options 会渲染成下拉框；
+        列表只能在插件加载时按当前 profile 动态生成，重载插件后刷新。
+        """
+        try:
+            schema = getattr(self._config_obj, "schema", None)
+            if not isinstance(schema, dict) or not self.scope.supported:
+                return
+            entry = schema.get("bound_profile")
+            if not isinstance(entry, dict):
+                return
+            choices = self.scope.profile_choices()
+            if not choices:
+                return
+            options = ["", "auto"]
+            labels = [
+                "自动（跟随 event_target / 已记住的归属）",
+                "重新自动判定（清除记住的归属）",
+            ]
+            subtitles = [
+                "留空：event_target → 已记住的归属 → 第一个合格会话",
+                "清空 plugin_state.json 里的 owner_profile 后重新判定",
+            ]
+            for value, label, sub in choices:
+                options.append(value)
+                labels.append(label)
+                subtitles.append(sub)
+            entry["options"] = options
+            entry["labels"] = labels
+            entry["subtitles"] = subtitles
+        except Exception as exc:
+            logger.debug("[world-journey] 配置文件下拉列表注入失败：%s", exc)
+
+    def _apply_auto_owner(self) -> None:
+        """bound_profile=auto：清掉记住的归属，回到「target → 第一个会话」自动判定。"""
+        if not is_auto_profile(self.cfg.get("bound_profile")):
+            return
+        if self._auto_owner_cleared:
+            return
+        self._auto_owner_cleared = True
+        if self.state.pop("owner_profile", None) is not None:
+            self._save_state()
+        logger.info(
+            "[world-journey] bound_profile=auto：已清除记住的归属；"
+            "按 event_target 或第一个合格会话重新判定。"
+        )
+
+    def _owner_status(self) -> tuple[bool, str | None, str]:
+        return owner_ready(
+            self.scope, self.cfg, str(self.state.get("owner_profile") or "")
+        )
+
+    def _owner_ready(self) -> bool:
+        if not self._enabled:
+            return False
+        self._apply_auto_owner()
+        ok, owner, reason = self._owner_status()
+        if not ok:
+            self._warn_owner_not_ready(owner, reason)
+        return ok
+
+    def _owner_display(self) -> str:
+        _ok, owner, _reason = self._owner_status()
+        if not owner:
+            return ""
+        return self.scope.display_name(owner) or owner
+
+    def _owner_reason(self) -> str:
+        ok, owner, reason = self._owner_status()
+        if ok:
+            return ""
+        if reason == "no_owner":
+            return (
+                "还没有确定这个旅行属于哪份 AstrBot 配置文件：先和机器人说一句话，"
+                "或在插件配置里设置【主动消息】发给谁 (event_target) / 【基本】bound_profile"
+            )
+        if reason == "owner_disabled":
+            return f"归属配置文件「{self.scope.display_name(owner or '')}」没有启用本插件"
+        if reason == "bound_unresolved":
+            return "bound_profile 找不到对应的 AstrBot 配置文件"
+        if reason == "target_unresolved":
+            return "event_target 找不到对应的 AstrBot 配置文件"
+        return reason
+
+    def _warn_owner_not_ready(self, owner: str | None, reason: str) -> None:
+        if reason == "no_owner":
+            # 首次运行还没认领，属于正常状态；initialize 已经提示过一次。
+            return
+        if reason == "owner_disabled":
+            self._warn_once(
+                f"owner-disabled:{owner or ''}",
+                "[world-journey] 归属配置文件「%s」的插件启用列表里没有 %s，插件保持停止。",
+                self.scope.display_name(owner or ""), PLUGIN_NAME,
+            )
+        elif reason in ("bound_unresolved", "target_unresolved"):
+            self._warn_once(
+                f"owner-invalid:{reason}",
+                "[world-journey] %s，插件保持停止；不会退回到其它配置文件。",
+                self._owner_reason(),
+            )
+
+    def _warn_once(self, key: str, message: str, *args: Any) -> None:
+        if key in self._warned:
+            return
+        self._warned.add(key)
+        logger.warning(message, *args)
+
+    def _record_owner(self, owner: str | None) -> None:
+        if not owner:
+            return
+        if str(self.state.get("owner_profile") or "") == owner:
+            return
+        self.state["owner_profile"] = owner
+        self._save_state()
+
+    def _target_allowed(self, target: str) -> bool:
+        text = str(target or "").strip()
+        if not text:
+            return False
+        allowed = target_allowed(
+            self.scope, self.cfg, str(self.state.get("owner_profile") or ""), text
+        )
+        if not allowed:
+            self._warn_once(
+                f"target:{text}",
+                "[world-journey] 目标会话 %s 不属于归属配置文件「%s」，已忽略。",
+                text, self._owner_display() or "?",
+            )
+        return allowed
+
     async def _ensure_ready(self) -> None:
         if not self._enabled:
             raise BridgeError("插件在配置里关闭了")
+        if not self._owner_ready():
+            raise BridgeError(self._owner_reason())
         async with self._ready_lock:
-            if self.bridge.ready:
-                return
-            self.bridge.config = self.cfg
-            self._write_engine_config()
-            await self.bridge.start()
+            if not self.bridge.ready:
+                self.bridge.config = self.cfg
+                self._write_engine_config()
+                await self.bridge.start()
             if not self._tools:
                 await self._register_tools()
+            # owner 可能在运行期被重新启用（配置文件改了 plugin_set 但 AstrBot 不重载插件）。
+            if self.pump is None:
+                self._start_pump()
+            if self._diary_task is None:
+                self._start_diary_task()
 
     # ---------------- 工具 ----------------
     async def _register_tools(self) -> None:
@@ -404,7 +579,7 @@ class WorldJourneyPlugin(Star):
 
         async def handler(event: AstrMessageEvent, **kwargs: Any) -> str:
             if not plugin._access_ok(event):
-                return "这个旅行工具只在指定会话可用。"
+                return "这个旅行工具在当前会话或 AstrBot 配置文件下不可用。"
             plugin._note_umo(event)
             try:
                 await plugin._ensure_ready()
@@ -430,11 +605,19 @@ class WorldJourneyPlugin(Star):
     @filter.on_llm_request()
     async def inject_prompt(self, event: AstrMessageEvent, req: ProviderRequest) -> None:
         if not self._access_ok(event):
+            # 归属之外 / 控制范围之外的配置：连工具 schema 都不给模型看。
             self._drop_journey_tools(req)
             return
-        if not self._enabled or not bool(self.cfg.get("inject_prompt", True)):
+        if not bool(self.cfg.get("inject_prompt", True)):
             return
         self._note_umo(event)
+        if not self.bridge.ready:
+            # 运行期才在 owner 配置里启用插件时，不用等 AstrBot 重载：这里补一次启动。
+            try:
+                await self._ensure_ready()
+            except Exception as exc:
+                logger.debug("[world-journey] 提示词注入前启动 sidecar 失败：%s", exc)
+                return
         if not self.bridge.ready:
             return
         try:
@@ -507,6 +690,11 @@ class WorldJourneyPlugin(Star):
     def _start_pump(self) -> None:
         if self.pump is not None:
             return
+        if not self._owner_ready():
+            return
+        target = str(self.cfg.get("event_target") or "").strip()
+        if target and not self._target_allowed(target):
+            target = ""
         mode = str(self.cfg.get("report_image_mode") or "off").lower()
         self.pump = EventPump(
             bridge=self.bridge,
@@ -514,9 +702,10 @@ class WorldJourneyPlugin(Star):
             save_state=self._save_state,
             deliver=self._deliver,
             log=logger,
-            enabled=bool(self.cfg.get("proactive_enabled", False)),
+            # owner / 配置文件可能运行期变化：不要让 pump 拿着启动时的布尔值一直发。
+            enabled=lambda: self._owner_ready() and bool(self.cfg.get("proactive_enabled", False)),
             debounce_seconds=int(self.cfg.get("debounce_seconds", 60) or 60),
-            target=str(self.cfg.get("event_target") or ""),
+            target=target,
             fallback_umo=lambda: "" if self._access_scope() == "target" else str(self.state.get("last_umo") or ""),
             image_factory=self._maybe_report_image if mode in {"always", "probability"} else None,
         )
@@ -631,6 +820,8 @@ class WorldJourneyPlugin(Star):
         return parse_write_time(str(self.cfg.get("diary_write_time") or ""))
 
     def _start_diary_task(self) -> None:
+        if not self._owner_ready():
+            return
         target = self._diary_write_time()
         if target is not None:
             logger.info("[world-journey] 自动写日记已启用：她当地 %02d:%02d。", target[0], target[1])
@@ -657,6 +848,8 @@ class WorldJourneyPlugin(Star):
 
     async def _maybe_auto_diary(self) -> None:
         """到她当地的目标时刻后，若当天还没写，就生成并写一篇。"""
+        if not self._owner_ready():
+            return
         target = self._diary_write_time()
         if target is None:
             return
@@ -691,7 +884,11 @@ class WorldJourneyPlugin(Star):
                 logger.warning("[world-journey] 自动日记失败：%s（10 分钟后重试）", exc)
 
     async def _write_auto_diary(self, snap: dict[str, Any], date_key: str) -> None:
-        provider = await self._get_provider()
+        hint = self._diary_notify_target()
+        if not hint:
+            last = str(self.state.get("last_umo") or "").strip()
+            hint = last if self._target_allowed(last) else ""
+        provider = await self._get_provider(hint)
         if provider is None:
             raise RuntimeError("AstrBot 没有可用的 LLM provider")
         system_prompt = await self.bridge.prompt()
@@ -733,16 +930,23 @@ class WorldJourneyPlugin(Star):
         await self._notify_diary_written(snap, date_key, body)
 
     def _diary_notify_target(self) -> str:
-        """日记推送对象：主要通知人 → event_target → 最近会话（target 控制范围时不兜底）。"""
-        target = str(self.cfg.get("diary_notify_target") or "").strip()
-        if target:
-            return target
-        target = str(self.cfg.get("event_target") or "").strip()
-        if target:
-            return target
+        """日记推送对象：主要通知人 → event_target → 最近会话。
+
+        所有候选都要属于 owner 配置文件；`access_scope=target` 时最后不兜底。
+        """
+        candidates = (
+            str(self.cfg.get("diary_notify_target") or "").strip(),
+            str(self.cfg.get("event_target") or "").strip(),
+        )
+        for target in candidates:
+            if target and self._target_allowed(target):
+                return target
         if self._access_scope() == "target":
             return ""
-        return str(self.state.get("last_umo") or "").strip()
+        last = str(self.state.get("last_umo") or "").strip()
+        if last and self._target_allowed(last):
+            return last
+        return ""
 
     async def _after_tool_diary_write(self, args: dict[str, Any], result: dict[str, Any]) -> None:
         """模型主动调 `journey_diary_write` 成功后：当天日记补推送。
@@ -798,8 +1002,11 @@ class WorldJourneyPlugin(Star):
             target = self._diary_notify_target()
             if not target:
                 logger.info(
-                    "[world-journey] 日记没处推送：diary_notify_target / event_target / 最近会话都是空的。"
+                    "[world-journey] 日记没处推送：diary_notify_target / event_target / 最近会话都是空的，"
+                    "或目标不属于归属配置文件。"
                 )
+                return False
+            if not self._target_allowed(target):
                 return False
             place = snap.get("place") if isinstance(snap.get("place"), dict) else {}
             city = str((place or {}).get("name") or "").strip()
@@ -918,21 +1125,36 @@ class WorldJourneyPlugin(Star):
             body = body[:4000].rstrip() + "…"
         return body
 
-    async def _get_provider(self):
+    async def _get_provider(self, umo: str | None = None):
+        """取 owner 配置的 LLM provider（自动日记用它，别用默认配置的模型/人格）。"""
+        umo = str(umo or "").strip() or None
+
+        def call(getter):
+            if umo is None:
+                return getter()
+            try:
+                return getter(umo=umo)
+            except TypeError:
+                return getter()
+
         getter = getattr(self.context, "get_using_provider_async", None)
         if callable(getter):
-            provider = getter()
+            provider = call(getter)
         else:
             getter = getattr(self.context, "get_using_provider", None)
             if not callable(getter):
                 return None
-            provider = getter()
+            provider = call(getter)
         if inspect.isawaitable(provider):
             provider = await provider
         return provider
 
 
     async def _deliver(self, target: str, text: str, photo_bytes: bytes | None) -> None:
+        if not self._owner_ready():
+            return
+        if not self._target_allowed(target):
+            return
         sent = False
         for chunk in self._split_text(text):
             ok = await self.context.send_message(target, MessageChain([Plain(chunk)]))
@@ -1623,8 +1845,31 @@ class WorldJourneyPlugin(Star):
         if not self._can_control(event):
             yield event.plain_result("这个操作需要管理员。")
             return
+        profile_lines: list[str] = []
+        if self.scope.supported:
+            current_key = self.scope.key_for_umo(
+                str(getattr(event, "unified_msg_origin", "") or "")
+            )
+            _ready, owner_key, _reason = self._owner_status()
+            _owner, source = self.scope.owner_from_config(
+                self.cfg, str(self.state.get("owner_profile") or "")
+            )
+            profile_lines = [
+                f"当前配置文件：{self.scope.display_name(current_key) or current_key or '?'}",
+                f"插件归属配置文件：{self.scope.display_name(owner_key or '') or owner_key or '未确定'}"
+                f"（来源 {source}）",
+                f"归属配置启用本插件："
+                f"{'是' if owner_key and self.scope.plugin_enabled(owner_key) else '否'}",
+                f"bound_profile：{self.cfg.get('bound_profile') or '（空=自动）'}",
+            ]
+            available = self.scope.available()
+            if available:
+                profile_lines.append(f"可填的配置文件：{'、'.join(available)}")
+        else:
+            profile_lines = ["配置文件归属：旧版 AstrBot（无多配置 API），只按 access_scope 控制"]
         lines = [
             f"插件：{PLUGIN_NAME}",
+            *profile_lines,
             f"数据目录：{self.data_dir}",
             f"引擎目录：{self.engine_dir}",
             f"上游源码：{RAW_DIR}",
@@ -1916,11 +2161,55 @@ class WorldJourneyPlugin(Star):
         return "target" if str(self.cfg.get("access_scope") or "all").lower() == "target" else "all"
 
     def _access_ok(self, event: AstrMessageEvent) -> bool:
-        return access_allowed(
-            self.cfg.get("access_scope"),
-            self.cfg.get("event_target"),
-            getattr(event, "unified_msg_origin", ""),
+        """所有入口（hook/命令/工具）的唯一闸：全局开关 + 配置文件归属 + plugin_set + 控制范围。"""
+        if not self._enabled:
+            return False
+        self._apply_auto_owner()
+        umo = str(getattr(event, "unified_msg_origin", "") or "").strip()
+        decision = decide_access(
+            self.scope,
+            self.cfg,
+            str(self.state.get("owner_profile") or ""),
+            umo,
+            lambda text: access_allowed(
+                self.cfg.get("access_scope"), self.cfg.get("event_target"), text
+            ),
         )
+        self._record_owner(decision.owner)
+        if decision.claim:
+            self._warn_once(
+                "claim-owner",
+                "[world-journey] 没有配置 event_target / bound_profile，已把这个旅行的归属记为"
+                "配置文件「%s」。想固定请在插件配置里设置【基本】手动指定归属的 AstrBot 配置文件 "
+                "(bound_profile)，或【主动消息】发给谁 (event_target)。",
+                self.scope.display_name(decision.claim) or decision.claim,
+            )
+        if not decision.allowed:
+            self._warn_denied(decision, umo)
+        return decision.allowed
+
+    def _warn_denied(self, decision: AccessDecision, umo: str) -> None:
+        """拒绝原因只记一次，避免每条 LLM 请求/每条消息刷日志。"""
+        reason = decision.reason
+        if reason == "other_profile":
+            current = self.scope.display_name(self.scope.key_for_umo(umo) or "") or "其它配置文件"
+            self._warn_once(
+                f"deny-other:{current}:{decision.owner or ''}",
+                "[world-journey] 忽略配置文件「%s」里的会话：这个旅行归属「%s」；"
+                "其它配置文件不注入、不响应命令/工具、不主动发消息。",
+                current,
+                self.scope.display_name(decision.owner or "") or decision.owner or "?",
+            )
+        elif reason in ("owner_disabled", "bound_unresolved", "target_unresolved"):
+            self._warn_owner_not_ready(decision.owner, reason)
+        elif reason == "profile_disabled":
+            current = self.scope.display_name(self.scope.key_for_umo(umo) or "") or "?"
+            self._warn_once(
+                f"deny-profile:{current}",
+                "[world-journey] 配置文件「%s」的插件启用列表里没有 %s，插件在这个配置里保持停止。",
+                current, PLUGIN_NAME,
+            )
+        # access_scope / no_umo / legacy 是预期内拒绝，不刷 warning。
 
     @staticmethod
     def _deny_access(event: AstrMessageEvent) -> None:
@@ -2123,10 +2412,11 @@ class WorldJourneyPlugin(Star):
                         "event_log_id": str(raw.get("event_log_id") or ""),
                         "diary_written_date": str(raw.get("diary_written_date") or ""),
                         "diary_notified_date": str(raw.get("diary_notified_date") or ""),
+                        "owner_profile": str(raw.get("owner_profile") or ""),
                     }
         except Exception:
             pass
-        return {"last_seq": 0, "last_umo": "", "event_log_id": ""}
+        return {"last_seq": 0, "last_umo": "", "event_log_id": "", "owner_profile": ""}
 
     def _save_state(self) -> None:
         try:

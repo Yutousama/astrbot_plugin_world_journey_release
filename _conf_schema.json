@@ -4,6 +4,12 @@
     "type": "bool",
     "default": true
   },
+  "bound_profile": {
+    "description": "【基本】手动指定归属的 AstrBot 配置文件",
+    "type": "string",
+    "default": "",
+    "hint": "从下拉列表里选当前旅行归属哪份 AstrBot 配置文件；列表在插件重载时刷新，也可手填配置文件名 / ID。选「自动」= 跟随 event_target / 已记住的归属；选「重新自动判定」= 清除记住的归属后重新判定。插件在其它配置文件里不注入、不响应命令/工具、不主动发消息。"
+  },
   "home_city": {
     "description": "【旅行】从哪儿出发",
     "type": "string",
@@ -319,7 +325,7 @@
       "all",
       "target"
     ],
-    "hint": "all = 所有好友/群组可用；target = 只有「主动消息发给谁」选中的个人/群组可用（命令、工具、提示词注入都限制）。target 但未选目标时全部拒绝。"
+    "hint": "all = 这个插件归属的 AstrBot 配置文件里所有好友/群组可用；target = 只有「主动消息发给谁」选中的个人/群组可用（命令、工具、提示词注入都限制）。target 但未选目标时全部拒绝。注意：插件只属于自己的归属配置文件，其它配置文件一律不生效，详见「AstrBot 多配置文件隔离」。"
   },
   "debounce_seconds": {
     "description": "【主动消息】路上事件的合并窗口（秒）",

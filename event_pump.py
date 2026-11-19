@@ -24,7 +24,7 @@ class EventPump:
         save_state: Callable[[], None],
         deliver: Callable[[str, str, bytes | None], Awaitable[None]],
         log: Any,
-        enabled: bool,
+        enabled: bool | Callable[[], bool],
         debounce_seconds: int,
         target: str,
         fallback_umo: Callable[[], str],
@@ -35,6 +35,7 @@ class EventPump:
         self.save_state = save_state
         self.deliver = deliver
         self.log = log
+        # bool 或 callable：owner 被禁用/重新启用时，pump 不用重启就能跟着变。
         self.enabled = enabled
         self.debounce_seconds = max(0, int(debounce_seconds))
         self.target = target.strip()
@@ -47,6 +48,14 @@ class EventPump:
     def start(self) -> None:
         if self._task is None or self._task.done():
             self._task = asyncio.create_task(self._run())
+
+    def _enabled_now(self) -> bool:
+        """enabled 支持 bool 或 callable；callable 抛异常时按关闭处理。"""
+        try:
+            value = self.enabled() if callable(self.enabled) else self.enabled
+        except Exception:
+            return False
+        return bool(value)
 
     async def stop(self) -> None:
         self._stop.set()
@@ -92,8 +101,8 @@ class EventPump:
             self.save_state()
 
     async def _tick(self) -> None:
-        if not self.enabled:
-            # 主动消息关着，也要跟着推进 seq，避免以后打开时补发一堆历史。
+        if not self._enabled_now():
+            # 主动消息关着/当前配置文件不归本插件管，也要跟着推进 seq，避免以后打开时补发一堆历史。
             with contextlib.suppress(Exception):
                 health = await self.bridge.health()
                 seq = int(health.get("lastSeq", 0) or 0)
