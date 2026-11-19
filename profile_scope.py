@@ -45,6 +45,46 @@ def _key_of_config(conf: Any) -> str:
     return _basename(getattr(conf, "config_path", ""))
 
 
+def profile_umo(event: Any) -> str:
+    """用于解析 AstrBot 配置文件的事件 UMO。
+
+    `unique_session` 会在事件进入 pipeline 前改写 `event.session_id`，但 AstrBot 选配置文件
+    用的是改写前的原始 UMO；原始值仍在 `event.message_obj.session_id` 里。这里把它还原，
+    避免用隔离后的 UMO 去路由配置文件（会落到别的配置）。
+    """
+    current = str(getattr(event, "unified_msg_origin", "") or "").strip()
+    try:
+        isolated = bool(event.get_extra("_session_isolated", False))
+    except Exception:
+        isolated = False
+    if not isolated:
+        return current
+    message = getattr(event, "message_obj", None)
+    original = str(getattr(message, "session_id", "") or "").strip()
+    if not original:
+        return current
+    session = getattr(event, "session", None)
+    platform_id = str(getattr(session, "platform_id", "") or "")
+    message_type = getattr(session, "message_type", None)
+    mtype = str(getattr(message_type, "value", message_type) or "")
+    if platform_id and mtype:
+        return f"{platform_id}:{mtype}:{original}"
+    return current
+
+
+def event_plugin_allowed(event: Any, plugin_name: str) -> bool:
+    """AstrBot 给事件算出的插件白名单（`event.plugins_name`）。
+
+    None = 不限制；显式列表必须包含本插件或 `"*"`；空列表 = 一个插件都不启用。
+    """
+    names = getattr(event, "plugins_name", None)
+    if not isinstance(names, (list, tuple)):
+        return True
+    if not names:
+        return False
+    return "*" in names or plugin_name in names
+
+
 class ProfileScope:
     """把 UMO / 配置项映射到 AstrBot 配置文件，并判断插件是否启用。"""
 
@@ -290,36 +330,43 @@ def decide_access(
     persisted: str,
     umo: Any,
     access_ok: Callable[[str], bool],
+    session_umo: Any = None,
 ) -> AccessDecision:
     """判定一个 UMO 是否可以使用插件。
 
+    - `umo` 是**配置文件路由 UMO**（unique_session 下应为原始 UMO，见 `profile_umo`）；
+    - `session_umo` 是**会话 UMO**（`event.unified_msg_origin`），用于 access_scope 和
+      会话非空判断；不传时与 `umo` 相同；
     - `scope.supported` 为 False（旧版 AstrBot）时只做 access_ok，保持旧行为；
-    - owner 未确定时，只有 access_ok 通过、UMO 非空、该配置 plugin_set 允许本插件，
+    - owner 未确定时，只有 access_ok 通过、会话非空、该配置 plugin_set 允许本插件，
       才允许「认领」（返回 claim=该配置），由调用方持久化；
     - owner 已确定时，事件必须属于 owner 配置，且 owner 配置启用了本插件。
     """
-    text = "" if umo is None else str(umo)
+    profile_text = "" if umo is None else str(umo).strip()
+    session_text = (
+        profile_text if session_umo is None else str(session_umo).strip()
+    )
+    if not session_text:
+        return AccessDecision(False, None, None, "no_umo")
     if not scope.supported:
-        return AccessDecision(bool(access_ok(text)), None, None, "legacy")
+        return AccessDecision(bool(access_ok(session_text)), None, None, "legacy")
 
     owner, source = scope.owner_from_config(cfg, persisted)
     if owner is None:
         if source in ("bound", "target"):
             return AccessDecision(False, None, None, f"{source}_unresolved")
-        if not access_ok(text):
+        if not access_ok(session_text):
             return AccessDecision(False, None, None, "access_scope")
-        if not text:
-            return AccessDecision(False, None, None, "no_umo")
-        key = scope.key_for_umo(text)
+        key = scope.key_for_umo(profile_text)
         if not key or not scope.plugin_enabled(key):
             return AccessDecision(False, None, None, "profile_disabled")
         return AccessDecision(True, key, key, "claimed")
 
     if not scope.plugin_enabled(owner):
         return AccessDecision(False, owner, None, "owner_disabled")
-    if not scope.in_profile(owner, text):
+    if not scope.in_profile(owner, profile_text):
         return AccessDecision(False, owner, None, "other_profile")
-    if not access_ok(text):
+    if not access_ok(session_text):
         return AccessDecision(False, owner, None, "access_scope")
     return AccessDecision(True, owner, None, "owner")
 

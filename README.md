@@ -1,12 +1,12 @@
-# 大肥鱼环游世界 · AstrBot 插件
+﻿# 大肥鱼环游世界 · AstrBot 插件
 
 让她真的出门旅行：自己挑目的地和交通方式，路上耗真实时间；到了按当地时间吃饭、看日出、写日记。
 
 - 发布仓库：<https://github.com/Yutousama/astrbot_plugin_world_journey_release>
 - 开发仓库：<https://github.com/Yutousama/astrbot_plugin_world_journey>
 - 插件作者：**yutou**
-- 版本：**v1.0.9**
-- 随包上游引擎：**`coopani-world-journey` 1.8.0**（实际版本以 `/journey_debug` 为准）
+- 版本：**v1.0.10**
+- 随包上游引擎：**`coopani-world-journey` 1.12.18**（实际版本以 `/journey_debug` 为准）
 
 旅行引擎来自上游 [`coopani-world-journey`](https://www.npmjs.com/package/coopani-world-journey)
 （原作者 Mr.Q，MIT），本插件只负责 AstrBot 接入；上游源码可在插件内从 npm 更新
@@ -114,6 +114,17 @@ sidecar 也只有一个，所以**一个 AstrBot 进程只跑一个旅行，只�
 > AstrBot 实例（各自一份 `plugin_data`）；按会话隔离多世界不在当前版本范围内。
 > `/journey_debug` 会显示「当前配置文件 / 插件归属配置文件 / 归属来源 / 归属配置启用本插件」，
 > 以及「可填的配置文件」列表（名字 + 文件名），可以直接抄进 `bound_profile`。
+
+### 会话级禁用与 unique_session
+
+- AstrBot 的「自定义规则」按会话禁用本插件时：`/journey*` 命令由 AstrBot 过滤；本插件还会额外保证
+  **提示词注入、`journey_*` 工具、主动消息、日记推送**都不在这个会话里工作。
+- 开启 AstrBot 的 `platform_settings.unique_session`（群成员各自独立会话）时，AstrBot 会改写事件
+  会话 ID；本插件按**原始会话**解析配置文件，避免隔离后的 ID 落到别的配置文件。此时建议用
+  【基本】手动指定归属的 AstrBot 配置文件 (`bound_profile`) 明确固定归属，不要只靠
+  `event_target` 反推（WebUI 的会话选择器可能存的是隔离后的会话 ID）。
+- `admin_only_controls` 同时作用于命令和对应模型工具（去某地、回来、接邀约、拍照、点名去吃、留路标）；
+  非管理员在聊天里看不到这些工具，直接调用也会被拒绝。
 
 ## 重置旅行
 
@@ -250,7 +261,7 @@ sidecar 也只有一个，所以**一个 AstrBot 进程只跑一个旅行，只�
 
 ## 工具
 
-旅行工具由引擎自动注册给 LLM，模型按对话自己调用（当前随包版本提供 23 个，
+旅行工具由引擎自动注册给 LLM，模型按对话自己调用（当前随包版本提供 25 个，
 以 `/journey_debug` 实际显示为准；上游更新后工具会自动增减）：
 
 - `journey_now` / `journey_stats` / `journey_draw_to` / `journey_return_home`
@@ -430,7 +441,7 @@ sidecar 也只有一个，所以**一个 AstrBot 进程只跑一个旅行，只�
 | 【主动消息】路上事件的合并窗口 (`debounce_seconds`) | 60 | 秒；壳层发送频率，和路上消息间隔 (`beat_gap`) 是两回事 |
 | 【主动消息】汇报配图 (`report_image_mode`) | `off` | `off` / `always` / `probability`；不必开自拍（开着出自拍，关着出空镜） |
 | 【主动消息】汇报配图概率 (`report_image_probability`) | 0.3 | 生成概率 |
-| 【权限】出发/点头/拍照/同步仅管理员 (`admin_only_controls`) | 开 | 这些命令仅管理员可用 |
+| 【权限】出发/点头/拍照/同步仅管理员 (`admin_only_controls`) | 开 | 这些命令和对应模型工具（去某地/回来/接邀约/拍照/去吃/留路标）仅管理员可用 |
 | 【权限】允许重置旅行数据 (`allow_reset`) | 开 | 允许 `/journey_reset`（始终仅管理员） |
 | 【上游更新】允许从 npm 更新上游源码 (`allow_upstream_update`) | 关 | 允许 `/journey_update`（见「安全说明」） |
 | 【上游更新】npm 包名 (`upstream_package`) | `coopani-world-journey` | 上游 npm 包名 |
@@ -493,6 +504,11 @@ sidecar 也只有一个，所以**一个 AstrBot 进程只跑一个旅行，只�
 - **归属配置文件里把插件禁用了，但插件看起来还活着**：`plugin_set` 里没有本插件时插件不启动 sidecar；
   如果刚在 WebUI 改了启用列表，AstrBot 不重载插件，但本插件会在下一次消息时按新配置拒绝，不用等重载。
   想彻底停掉后台进程，重载一次插件即可。
+- **在自定义规则里按会话禁用了插件，仍有注入/工具/主动消息**：确认插件已重载到本版本；
+  本版本会把会话级禁用一个闸门同时用于 hook、工具、主动消息和日记推送。
+- **开了 `unique_session` 后，归属配置文件跑到另一份**：AstrBot 会改写事件会话 ID；请用
+  【基本】手动指定归属的 AstrBot 配置文件 (`bound_profile`) 固定归属，不要只靠 `event_target` 反推。
+  日志里出现「unique_session 隔离」时 `/journey_debug` 会同时显示原始会话和隔离会话。
 - **插件加载失败**：看 `data/logs/astrbot.log` 里本插件的报错。
 - **提示 Node 不可用**：装 Node 22.7+，或填【高级】Node 可执行文件路径 (`node_path`) 指向 `node.exe`。
 - **`ERR_UNSUPPORTED_TYPESCRIPT_SYNTAX`**：Node 版本过新而插件过旧，把插件更新到 v1.0.3+（或改用 Node 24 LTS）。

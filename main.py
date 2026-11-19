@@ -45,10 +45,12 @@ from .defaults import (
 from .diary_view import clock_minutes, parse_write_time, plain_text, read_diary_entries
 from .event_pump import EventPump
 from .profile_scope import (
-    AccessDecision, ProfileScope, decide_access, is_auto_profile, owner_ready,
-    target_allowed,
+    AccessDecision, ProfileScope, decide_access, event_plugin_allowed,
+    is_auto_profile, owner_ready, profile_umo, target_allowed,
 )
 from .reset import clear_memory_dir
+from .session_policy import SessionPolicy
+from .tool_policy import ADMIN_ONLY_TOOLS, drop_tool_names, tool_needs_admin
 from .upstream_version import downgrade_hint, newest_version, read_pkg_version, version_key
 
 PLUGIN_NAME = "astrbot_plugin_world_journey"
@@ -124,7 +126,9 @@ class WorldJourneyPlugin(Star):
         # 因此一个进程只服务一份配置文件（owner）；归属判断全在 profile_scope 里，见 §隔离。
         self.scope = ProfileScope(self.context, PLUGIN_NAME)
         self._refresh_profile_choices()
+        self.session_policy = SessionPolicy(PLUGIN_NAME, log=logger)
         self._warned: set[str] = set()
+        self._tool_names: set[str] = set()
         # bound_profile=auto 时只清一次记住的归属，避免每条消息都清一遍。
         self._auto_owner_cleared = False
         self.bridge = SidecarBridge(data_dir=self.data_dir, config=self.cfg, log=logger)
@@ -513,9 +517,18 @@ class WorldJourneyPlugin(Star):
         text = str(target or "").strip()
         if not text:
             return False
-        allowed = target_allowed(
-            self.scope, self.cfg, str(self.state.get("owner_profile") or ""), text
-        )
+        persisted = str(self.state.get("owner_profile") or "")
+        # 这两个目标是 owner 授权来源，unique_session 下用隔离 UMO 反查配置文件名会误判，
+        # 直接信任：last_umo 只会在 _access_ok 通过后写入；event_target 是 owner 的来源本身。
+        if text == str(self.state.get("last_umo") or "").strip():
+            owner_key = str(self.state.get("owner_profile") or "")
+            last_owner = str(self.state.get("last_umo_owner") or "")
+            if not owner_key or last_owner == owner_key:
+                return True
+        _owner, source = self.scope.owner_from_config(self.cfg, persisted)
+        if source == "target" and text == str(self.cfg.get("event_target") or "").strip():
+            return True
+        allowed = target_allowed(self.scope, self.cfg, persisted, text)
         if not allowed:
             self._warn_once(
                 f"target:{text}",
@@ -572,14 +585,19 @@ class WorldJourneyPlugin(Star):
             # 旧版 AstrBot 兼容
             self.context.provider_manager.llm_tools.func_list.extend(tools)
         self._tools = tools
+        self._tool_names = {tool.name for tool in tools}
         logger.info("[world-journey] 注册工具：%s", "、".join(t.name for t in tools))
 
     def _make_tool_handler(self, name: str):
         plugin = self
 
         async def handler(event: AstrMessageEvent, **kwargs: Any) -> str:
+            if not await plugin.session_policy.allows_event(event):
+                return "这个旅行工具在当前会话被禁用了。"
             if not plugin._access_ok(event):
                 return "这个旅行工具在当前会话或 AstrBot 配置文件下不可用。"
+            if tool_needs_admin(name) and not plugin._can_control(event):
+                return "这个操作需要管理员；可以在插件配置里关掉 admin_only_controls。"
             plugin._note_umo(event)
             try:
                 await plugin._ensure_ready()
@@ -600,17 +618,25 @@ class WorldJourneyPlugin(Star):
             with contextlib.suppress(Exception):
                 self.context.unregister_llm_tool(tool.name)
         self._tools = []
+        self._tool_names = set()
 
     # ---------------- 提示词 ----------------
     @filter.on_llm_request()
     async def inject_prompt(self, event: AstrMessageEvent, req: ProviderRequest) -> None:
+        if not await self.session_policy.allows_event(event):
+            # 会话级自定义规则禁用了本插件：连工具 schema 都不给模型看。
+            self._drop_tools(req, self._tool_names)
+            return
         if not self._access_ok(event):
             # 归属之外 / 控制范围之外的配置：连工具 schema 都不给模型看。
-            self._drop_journey_tools(req)
-            return
-        if not bool(self.cfg.get("inject_prompt", True)):
+            self._drop_tools(req, self._tool_names)
             return
         self._note_umo(event)
+        if not self._can_control(event):
+            # 非管理员看不到「控制类」工具；只删本插件已注册的名字，避免误伤别的插件。
+            self._drop_tools(req, ADMIN_ONLY_TOOLS & self._tool_names)
+        if not bool(self.cfg.get("inject_prompt", True)):
+            return
         if not self.bridge.ready:
             # 运行期才在 owner 配置里启用插件时，不用等 AstrBot 重载：这里补一次启动。
             try:
@@ -681,7 +707,7 @@ class WorldJourneyPlugin(Star):
         if not self._recent_reports or not self._report_target:
             return ""
         umo = str(getattr(event, "unified_msg_origin", "") or "").strip()
-        if umo != self._report_target:
+        if self._report_target not in {umo, profile_umo(event)}:
             return ""
         reports = self._recent_reports[-count:]
         return "最近发给这个会话的旅行汇报（从旧到新）：\n" + "\n".join(f"- {r}" for r in reports)
@@ -727,6 +753,8 @@ class WorldJourneyPlugin(Star):
         用户不翻日志也知道下一步该改哪个配置。
         """
         if str(event.get("type") or "") == "journey.photo":
+            return None, ""
+        if not self._owner_ready():
             return None, ""
         mode = str(self.cfg.get("report_image_mode") or "off").lower()
         if mode == "off":
@@ -884,6 +912,8 @@ class WorldJourneyPlugin(Star):
                 logger.warning("[world-journey] 自动日记失败：%s（10 分钟后重试）", exc)
 
     async def _write_auto_diary(self, snap: dict[str, Any], date_key: str) -> None:
+        if not self._owner_ready():
+            return
         hint = self._diary_notify_target()
         if not hint:
             last = str(self.state.get("last_umo") or "").strip()
@@ -912,6 +942,8 @@ class WorldJourneyPlugin(Star):
         if any(entry.date_key == date_key for entry in read_diary_entries(self._diary_dirs(snap))):
             self.state["diary_written_date"] = date_key
             self._save_state()
+            return
+        if not self._owner_ready():
             return
         result = await self.bridge.call_tool(
             "journey_diary_write",
@@ -999,6 +1031,8 @@ class WorldJourneyPlugin(Star):
         async with self._diary_notify_lock:
             if str(self.state.get("diary_notified_date") or "") == date_key:
                 return False
+            if not self._owner_ready():
+                return False
             target = self._diary_notify_target()
             if not target:
                 logger.info(
@@ -1007,6 +1041,12 @@ class WorldJourneyPlugin(Star):
                 )
                 return False
             if not self._target_allowed(target):
+                return False
+            if not await self.session_policy.allows(target):
+                logger.info(
+                    "[world-journey] 日记目标会话 %s 在 AstrBot 会话规则里禁用了本插件，跳过推送。",
+                    target,
+                )
                 return False
             place = snap.get("place") if isinstance(snap.get("place"), dict) else {}
             city = str((place or {}).get("name") or "").strip()
@@ -1154,6 +1194,13 @@ class WorldJourneyPlugin(Star):
         if not self._owner_ready():
             return
         if not self._target_allowed(target):
+            return
+        if not await self.session_policy.allows(target):
+            self._warn_once(
+                f"deliver-session:{target}",
+                "[world-journey] 目标会话 %s 在 AstrBot 会话规则里禁用了本插件，跳过主动消息。",
+                target,
+            )
             return
         sent = False
         for chunk in self._split_text(text):
@@ -1531,11 +1578,21 @@ class WorldJourneyPlugin(Star):
             return
         self._note_umo(event)
         umo = str(getattr(event, "unified_msg_origin", "") or "").strip()
-        self._photo_task = asyncio.create_task(self._photo_background(umo, tool_args))
+        route_umo = profile_umo(event)
+        self._photo_task = asyncio.create_task(
+            self._photo_background(umo, tool_args, alias_umos={route_umo})
+        )
         yield event.plain_result("开始拍了；出图后自动发过来，不用再发 /journey_photo。")
 
-    async def _photo_background(self, umo: str, tool_args: dict[str, str] | None = None) -> None:
+    async def _photo_background(
+        self,
+        umo: str,
+        tool_args: dict[str, str] | None = None,
+        alias_umos: set[str] | None = None,
+    ) -> None:
         try:
+            if not await self.session_policy.allows(umo):
+                return
             await self._ensure_ready()
             if tool_args is None:
                 result = await self.bridge.photo()
@@ -1564,14 +1621,21 @@ class WorldJourneyPlugin(Star):
             file = str(photo.get("file") or "")
             proactive = bool(self.cfg.get("proactive_enabled", False))
             event_target = str(self.cfg.get("event_target") or "").strip()
-            # 主动消息开着且目标就是当前会话：让事件泵发，避免重复。
-            if proactive and (not event_target or event_target == umo):
+            aliases = {value for value in (alias_umos or set()) if value}
+            # 主动消息开着且目标就是当前会话（含 unique_session 的原始 UMO）：让事件泵发，避免重复。
+            if proactive and (
+                not event_target or event_target == umo or event_target in aliases
+            ):
                 return
             if not file:
                 await self._send_plain(umo, text)
                 return
             try:
                 data = await self.bridge.media(file)
+                if not self._owner_ready():
+                    return
+                if not await self.session_policy.allows(umo):
+                    return
                 await self.context.send_message(
                     umo, MessageChain([Plain(text), Image.fromBytes(data)])
                 )
@@ -1585,7 +1649,11 @@ class WorldJourneyPlugin(Star):
             self._photo_task = None
 
     async def _send_plain(self, target: str, text: str) -> None:
-        if not target:
+        if not self._owner_ready():
+            return
+        if not target or not self._target_allowed(target):
+            return
+        if not await self.session_policy.allows(target):
             return
         with contextlib.suppress(Exception):
             await self.context.send_message(target, MessageChain([Plain(text)]))
@@ -1847,9 +1915,8 @@ class WorldJourneyPlugin(Star):
             return
         profile_lines: list[str] = []
         if self.scope.supported:
-            current_key = self.scope.key_for_umo(
-                str(getattr(event, "unified_msg_origin", "") or "")
-            )
+            route_umo = profile_umo(event)
+            current_key = self.scope.key_for_umo(route_umo)
             _ready, owner_key, _reason = self._owner_status()
             _owner, source = self.scope.owner_from_config(
                 self.cfg, str(self.state.get("owner_profile") or "")
@@ -1862,6 +1929,9 @@ class WorldJourneyPlugin(Star):
                 f"{'是' if owner_key and self.scope.plugin_enabled(owner_key) else '否'}",
                 f"bound_profile：{self.cfg.get('bound_profile') or '（空=自动）'}",
             ]
+            session_umo = str(getattr(event, "unified_msg_origin", "") or "")
+            if session_umo and session_umo != route_umo:
+                profile_lines.append(f"当前会话（unique_session 隔离）：{session_umo}")
             available = self.scope.available()
             if available:
                 profile_lines.append(f"可填的配置文件：{'、'.join(available)}")
@@ -2164,16 +2234,30 @@ class WorldJourneyPlugin(Star):
         """所有入口（hook/命令/工具）的唯一闸：全局开关 + 配置文件归属 + plugin_set + 控制范围。"""
         if not self._enabled:
             return False
+        if not event_plugin_allowed(event, PLUGIN_NAME):
+            return False
         self._apply_auto_owner()
-        umo = str(getattr(event, "unified_msg_origin", "") or "").strip()
+        session_umo = str(getattr(event, "unified_msg_origin", "") or "").strip()
+        route_umo = profile_umo(event)
+        if not session_umo:
+            return False
+
+        def _access(text: str) -> bool:
+            # access_scope=target 时，WebUI 选的可能是隔离 UMO，手填的可能是原始 UMO：
+            # 两者都代表同一个事件，任一匹配即可；配置文件归属仍只看 route_umo。
+            target = self.cfg.get("event_target")
+            scope = self.cfg.get("access_scope")
+            return access_allowed(scope, target, text) or access_allowed(
+                scope, target, route_umo
+            )
+
         decision = decide_access(
             self.scope,
             self.cfg,
             str(self.state.get("owner_profile") or ""),
-            umo,
-            lambda text: access_allowed(
-                self.cfg.get("access_scope"), self.cfg.get("event_target"), text
-            ),
+            route_umo,
+            _access,
+            session_umo=session_umo,
         )
         self._record_owner(decision.owner)
         if decision.claim:
@@ -2185,7 +2269,7 @@ class WorldJourneyPlugin(Star):
                 self.scope.display_name(decision.claim) or decision.claim,
             )
         if not decision.allowed:
-            self._warn_denied(decision, umo)
+            self._warn_denied(decision, route_umo)
         return decision.allowed
 
     def _warn_denied(self, decision: AccessDecision, umo: str) -> None:
@@ -2223,15 +2307,15 @@ class WorldJourneyPlugin(Star):
         except Exception:
             return False
 
-    @staticmethod
-    def _drop_journey_tools(req: ProviderRequest) -> None:
-        """非目标会话连工具 schema 都不给，避免模型看到再尝试。"""
+    def _drop_tools(self, req: ProviderRequest, names: set[str]) -> None:
+        """只从请求里删掉指定名字的工具，避免误伤别的插件的 journey_*。"""
         toolset = getattr(req, "func_tool", None)
         tools = getattr(toolset, "tools", None)
-        if isinstance(tools, list):
-            kept = [t for t in tools if not str(getattr(t, "name", "")).startswith("journey_")]
-            if len(kept) != len(tools):
-                toolset.tools = kept
+        if not isinstance(tools, list):
+            return
+        kept = drop_tool_names(tools, names)
+        if len(kept) != len(tools):
+            toolset.tools = kept
 
     def _can_control(self, event: AstrMessageEvent) -> bool:
         if not bool(self.cfg.get("admin_only_controls", True)):
@@ -2251,8 +2335,13 @@ class WorldJourneyPlugin(Star):
 
     def _note_umo(self, event: AstrMessageEvent) -> None:
         umo = str(getattr(event, "unified_msg_origin", "") or "").strip()
-        if umo and umo != self.state.get("last_umo"):
+        owner = str(self.state.get("owner_profile") or "")
+        if umo and (
+            umo != self.state.get("last_umo")
+            or owner != str(self.state.get("last_umo_owner") or "")
+        ):
             self.state["last_umo"] = umo
+            self.state["last_umo_owner"] = owner
             self._save_state()
 
     # ---------------- 状态 ----------------
@@ -2409,6 +2498,7 @@ class WorldJourneyPlugin(Star):
                     return {
                         "last_seq": int(raw.get("last_seq", 0) or 0),
                         "last_umo": str(raw.get("last_umo") or ""),
+                        "last_umo_owner": str(raw.get("last_umo_owner") or ""),
                         "event_log_id": str(raw.get("event_log_id") or ""),
                         "diary_written_date": str(raw.get("diary_written_date") or ""),
                         "diary_notified_date": str(raw.get("diary_notified_date") or ""),
@@ -2416,7 +2506,7 @@ class WorldJourneyPlugin(Star):
                     }
         except Exception:
             pass
-        return {"last_seq": 0, "last_umo": "", "event_log_id": "", "owner_profile": ""}
+        return {"last_seq": 0, "last_umo": "", "last_umo_owner": "", "event_log_id": "", "owner_profile": ""}
 
     def _save_state(self) -> None:
         try:

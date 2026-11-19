@@ -365,7 +365,8 @@
   "admin_only_controls": {
     "description": "【权限】出发/点头/拍照/同步仅管理员",
     "type": "bool",
-    "default": true
+    "default": true,
+    "hint": "打开后，相关命令和对应的模型工具（去某地、回来、接邀约、拍照、点名去吃、留路标）都要求 AstrBot 管理员；非管理员在聊天里看不到这些工具。关掉后不限制。"
   },
   "allow_reset": {
     "description": "【权限】允许重置旅行数据",

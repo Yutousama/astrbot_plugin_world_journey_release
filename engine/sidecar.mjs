@@ -1432,7 +1432,7 @@ function text(value) {
 }
 
 // adapter/bridge.ts
-var BRIDGE_VERSION = true ? "1.0.9" : "dev";
+var BRIDGE_VERSION = true ? "1.0.10" : "dev";
 var DEFAULT_BOT_NAME = "AstrBot\u5927\u80A5\u9C7C";
 var PET_NAME_LIMIT = 24;
 var INVISIBLE = /[\u00AD\u200B-\u200F\u2060\uFEFF]/g;
