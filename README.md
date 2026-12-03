@@ -1,4 +1,4 @@
-﻿# 大肥鱼环游世界 · AstrBot 插件
+# 大肥鱼环游世界 · AstrBot 插件
 
 让她真的出门旅行：自己挑目的地和交通方式，路上耗真实时间；到了按当地时间吃饭、看日出、写日记。
 
@@ -156,9 +156,22 @@ sidecar 也只有一个，所以**一个 AstrBot 进程只跑一个旅行，只�
 
 - 参考图只保证「长相接近」，不保证 100% 一致；底模/中转站必须支持图生图。
 - 开着自拍但没有参考图时，照片会失败，**不会退回空镜**。
-- 超过 600 KB 的参考图会自动压一份（最长边 1024、JPEG）再发，原图不动；
-  不想要压缩就关掉【自拍】参考图自动压缩 (`selfie_reference_shrink`)。图太大时有的服务会报错或干脆丢弃参考图。
+- 超过上限的参考图会自动压一份再发，原图不动；不想要压缩就关掉【自拍】参考图自动压缩
+  (`selfie_reference_shrink`)。**上限按接口形状分两档**：默认 `600 KB / 最长边 1024`，
+  万相·Qwen-Image 那档是 `32 KB / 最长边 512` —— 那家网关会把偏大的 data URL 先转存成它自己的
+  文件，转存出来的链接路径被转义，上游就回 `Cannot determine file type`。
+  压完还超限会继续往下降档（质量、边长逐级退），退到最小一档仍超限就留一行警告。
 - 自动拍照和 `/journey_photo` 都走这套；失败只写日志/回命令，不阻塞旅行。
+
+### 同行双人出镜（仅 LLM 主动拍照）
+
+让 LLM 调用 `journey_photo` 拍照时，插件按当前旅行状态判断是否有已会合、仍在场的伙伴。多人同行时只取第一位；已经分开、尚未会合或只是叙事同行时，不加伙伴。本功能适用于云端生图链路，不改变 `/journey_photo` 命令、自动拍照、面板补拍或汇报配图。
+
+- 可在【自拍】伙伴参考图集 (`partner_reference`) 上传多张图。同一段同行固定抽一张，不按名字匹配。想使用主角参考图，请同时启用自拍并配置 `selfie_reference`。
+- 【自拍】伙伴参考图本地拼图 (`partner_reference_collage`) **默认开启**：在本机把自己和伙伴的参考图上下拼成一张，再把这一张图交给模型画合照。模型只负责画合照、不负责拼图，正常路径只发一次生图请求，成图不限制角色站位。关闭后，支持双图编码的接口按「自己、伙伴」发送两张；网关能否接受仍取决于实际服务。
+- 没有可用伙伴图、拼图失败或双图不受支持时，按插件自身角色形象画两个独立个体，分别代表自己和伙伴。有可用自拍参考图时两者共用该形象，没有则用角色文字描述。正常的模型故障回退仍然保留。
+- LLM 提供的完整 `prompt` 作为正文，不叠加旧模板；保留必要的生图守卫与角色说明。明确想拍单人或空镜时，可让 LLM 选择相应取景模式，不会强塞伙伴。
+- 云端人物拍照（包括命令和 LLM 工具）不要求沿用参考图的服装：保留角色外貌，按拍摄地点、当地时间、天气、可用的昼夜气温预报和室内外活动搭配衣着。双人各自保留脸型、五官、发型、发色和标志性特征，不互换或融合。表情跟随提示词里的情绪、动作和互动，不固定微笑；没有心情线索时由模型按场景自然表现。
 
 ### 模型降级与自拍独立接口
 
@@ -171,11 +184,49 @@ sidecar 也只有一个，所以**一个 AstrBot 进程只跑一个旅行，只�
 ### 接口形状
 
 不同生图服务认的请求写法不同（multipart 还是 JSON、参考图放哪个字段），
-插件按模型名和接口地址**自动识别**，一般不用管。
+插件按模型名和接口地址**自动识别**，一般不用管。自动识别的优先级是：
+**显式钉的值 > 旧字段 > 模型名 > 接口地址 > 默认**。模型名这一层现在认三家：
+
+| 模型名 | 认成 | 依据 |
+| --- | --- | --- |
+| 带 `grok` / `imagine` | Grok 写法（`image:{url}`，不带 `size`/`watermark`） | xAI 的编辑接口只有这一种吃法 |
+| `dall-e` / `gpt-image` / `chatgpt-image` 开头 | OpenAI 原生 multipart | OpenAI 官方就是 multipart |
+| `wan2.x-image` / `wanx…image` / `qwen-image…` 开头 | 百炼原生 `multimodal-generation` | 实测：千问兼容面的 `/images/generations` 回 `400 url error`、`/images/edits` 回 `404 Api not found`，只有原生端点出图 |
 
 只有当中转站连自动识别的写法也不认时，才在【高级】额外引擎配置 (`extra_config`) 里钉死：
 `{"imageShape": "grok" | "openai" | "relay" | "generation" | "wan"}`。钉死后对全部模型
 **全局生效**，混用多家做降级时**不要钉**，留自动识别。
+
+`wan3.0-video` 这类**视频**模型不会被认成千问生图方言（判据要求名字里带 `image`）。
+
+### 用万相 / Qwen-Image 出片
+
+和 Grok 一样没有专门开关：接口地址、密钥、模型名填上就行，形状按模型名自动认。
+这两家的原生接口**细节并不一样**，插件按官方文档分别处理：
+
+| | 万相 `wan2.7-image` / `wan2.7-image-pro` | 千问图像 `qwen-image-3.0-pro` |
+| --- | --- | --- |
+| 端点 | `POST {origin}/api/v1/services/aigc/multimodal-generation/generation` | 同左 |
+| 尺寸写法 | 档位 `1K` / `2K` | **`宽*高`（星号）**，如 `1024*1024`；总像素须在 512×512–2048×2048、比例 1:8–8:1 |
+| 尺寸不合法 / 写成比例 | 原样发给服务商 | **干脆不发 `size`**，由模型自选（发 `1K` 它不认，会静默按自己的比例出） |
+| 返回格式 | 默认 `url`（24 小时时效的签名链接，插件再下载一次） | 同步调用直接要 `b64_json`，省掉下载那一跳 |
+| 实测耗时 | 15 秒 | 关掉思考模式后仍需数分钟（默认 90 秒等不到） |
+
+要注意的几件事：
+
+- 【生图】出图最多等几秒 (`image_timeout_sec`) 建议 **320–400**，默认 90 秒必然等不到；
+  插件原生请求一律带 `thinking_mode:false`（官方默认开，纯粹多花几十秒）。
+- **参考图**：官方允许公开 URL 或 data URL，上限 10 MB、宽高 1–8000px（建议 384–2048）、比例 ≤10:1。
+  但 Token Plan 那层网关会把**偏大的 data URL 先转存**成它自己的文件，转存链接的路径分隔符被转义，
+  上游就回 `Cannot determine file type` —— 那是**网关的 bug，不是千问的要求**。
+  所以这一族走 `32 KB / 512` 的压缩档（超限会自动继续降档）。
+  **更稳的做法**：在【自拍】参考图路径 (`selfie_reference_path`) 填一个公开可访问的 http(s) URL，
+  插件对 URL 不压缩、原样交给接口。
+- **计费按输出面积分档**：不大于 2,250,000 像素算 `1k` 档，更大算 `2k` 档 —— 尺寸直接影响价格。
+- 一次生成几张：原生方言固定 1 张（`n:1`）；官方支持 1–6，但每张都单独计费。
+- 走中转站时**渠道类型必须是原生（DashScope）类型**。OpenAI 兼容类型的渠道代理不了原生路径，
+  会回 `503 Task request failed`；这时把【自拍】接口地址 (`selfie_api`) 单独指向原生网关
+  （代价是这部分用量不进中转站统计）。
 
 ### 用 Grok（xAI）出片
 
@@ -267,7 +318,7 @@ sidecar 也只有一个，所以**一个 AstrBot 进程只跑一个旅行，只�
 - `journey_now` / `journey_stats` / `journey_draw_to` / `journey_return_home`
 - `journey_diary_write` / `journey_diary_read`
 - `journey_photo`：题材（晚饭/街景/星空/节日/特写……）、`view`（地面/天空）、
-  `focus`「怎么拍」、`describe`「画面里有什么」（≤60 字）
+  `focus`「怎么拍」、`describe`「画面里有什么」（随上游版本而定）。云端生图还可传完整 `prompt`（≤300 字）及 `cast`：`auto`（默认）、`solo`（单人）、`scene`（空镜）
 - `journey_go_to` / `journey_lodging` / `journey_taste` / `journey_pet`
 - `journey_monthly` / `journey_yearly`（月报、年报）
 - `journey_invite` / `journey_accept`（碰面联机：发邀约、接邀约）
@@ -448,15 +499,17 @@ sidecar 也只有一个，所以**一个 AstrBot 进程只跑一个旅行，只�
 | 【上游更新】npm registry (`upstream_registry`) | `https://registry.npmjs.org` | npm registry |
 | 【上游更新】成功时附上更新日志 (`update_show_changelog`) | 关 | `/journey_update` 成功时是否附上上游更新日志 |
 | 【自拍】生图必须含自拍 (`selfie_enabled`) | 关 | 所有照片必须是自拍 |
-| 【自拍】参考图 (`selfie_reference`) | 空 | WebUI 上传；超过 600KB 自动压一份再发，原图不动 |
-| 【自拍】参考图自动压缩 (`selfie_reference_shrink`) | 开 | 关掉就原样发送（图太大时有的服务会 502 或丢弃参考图） |
+| 【自拍】参考图 (`selfie_reference`) | 空 | WebUI 上传；超过上限自动压一份再发，原图不动（默认 `600KB/1024`，万相·Qwen-Image 那档 `32KB/512`） |
+| 【自拍】伙伴参考图集 (`partner_reference`) | 空 | 可上传多张，仅 LLM 主动拍照遇到实际同行者时使用；同一段同行固定选一张 |
+| 【自拍】伙伴参考图本地拼图 (`partner_reference_collage`) | 开 | 上下合成本地单图；关闭后在支持的接口形状上发送两张原参考图 |
+| 【自拍】参考图自动压缩 (`selfie_reference_shrink`) | 开 | 关掉就原样发送（图太大时有的服务会 502、丢弃参考图，或回 `Cannot determine file type`） |
 | 【自拍】参考图路径 (`selfie_reference_path`) | 空 | 不上传文件时可填绝对路径或 URL，追加在上传文件之后 |
 | 【自拍】主体称呼 (`selfie_subject`) | `她本人` | 提示词里的 `{subject}` |
 | 【模板】统一提示词模板 (`image_prompt_template`) | 内置默认文本 | 出镜（相册、`/journey_photo`、汇报配图）；占位符见「提示词模板」 |
 | 【模板】空镜提示词模板 (`image_prompt_scene_template`) | 内置默认文本 | 自拍关着时用 |
 | 【模板】空镜也套用模板 (`image_prompt_for_scene`) | 开 | 关掉后空镜只用上游原话 |
 | 【自拍】接口地址 / 接口密钥 / 模型名 (`selfie_api` / `selfie_key` / `selfie_model`) | 空 | 留空沿用【生图】配置（模型名列表按顺序降级）；接口类型是 ComfyUI 时要自拍就得单独指云端 |
-| 【自拍】尺寸 (`selfie_size`) | 空 | 留空跟随【生图】出图尺寸 (`image_size`)，再空＝不发尺寸（云端默认方形）；Grok 形状下还能写 `3:4` / `2k` |
+| 【自拍】尺寸 (`selfie_size`) | 空 | 留空跟随【生图】出图尺寸 (`image_size`)，**再空按 `1024x1024` 发**（不是"不发"）；Grok 形状下还能写 `3:4` / `2k`，千问图像族会翻成 `1024*1024`，万相族翻成 `1K` |
 | 【高级】离线模式 (`offline`) | 关 | 不查天气/酒店/生图；旅行和作息照常 |
 | 【高级】Node 可执行文件路径 (`node_path`) | 空 | Node 22.7+ 路径；留空自动找 |
 | 【高级】sidecar 端口 (`sidecar_port`) | 0 | 0 = 自动选空闲端口 |
@@ -516,16 +569,27 @@ sidecar 也只有一个，所以**一个 AstrBot 进程只跑一个旅行，只�
 - **主动消息没来**：确认【主动消息】主动发旅行事件 (`proactive_enabled`)、发给谁 (`event_target`)
   （或先和机器人说一句话）、引擎进程已就绪。
 - **照片和参考图完全不像（但没报错）**：先跑 `/journey_debug` 看当前生图形状。
-  模型名里带 `grok`/`imagine` 就必须走 Grok 写法（自动识别会处理；被手工钉成别的形状就会这样——
-  服务可能收下请求、丢掉不认识的参考图，照样正常出一张和她无关的图）。
+  模型名里带 `grok`/`imagine` 就必须走 Grok 写法，名字以 `wan…image`/`qwen-image` 开头就必须走
+  百炼原生写法（自动识别会处理；被手工钉成别的形状就会这样——服务可能收下请求、
+  丢掉不认识的参考图，照样正常出一张和她无关的图）。
   另一种可能是图太大被丢弃：确认【自拍】参考图自动压缩 (`selfie_reference_shrink`) 是开的。
 - **`fetch failed` / 连不上 `api.x.ai`**：生图请求默认不走系统代理；见「用 Grok（xAI）出片」的代理设置。
 - **照片没拍**：配好【生图】接口地址 / 密钥 / 模型名 (`image_api` / `image_key` / `image_model`)；
   用 ComfyUI 时核对接口类型 (`image_protocol`) = `comfyui` + 工作流 JSON (`image_workflow`)——协议选错
   **不报错**，只是一直拍不出来。失败原因会回在 `/journey_photo`。
-- **汇报只有文字、末尾带一句生图失败原因**：`HTTP 400` 点名参考图字段 → 该服务不认当前形状，
-  换模型名或在【高级】额外引擎配置 (`extra_config`) 钉形状；报错点名 `size` → 选【生图】请求字段兼容
-  (`image_compat`) = `no_size`；`HTTP 502` → 中转站自身问题，重试或换模型。
+- **汇报只有文字、末尾带一句生图失败原因**：按报错原文分诊，别乱换设置——
+  - `HTTP 400` 点名参考图字段 → 该服务不认当前形状，换模型名或在【高级】额外引擎配置
+    (`extra_config`) 钉形状；
+  - `HTTP 400` 报 `url error, please check url` / `HTTP 404` 报 `Api not found` → 你在用千问的
+    **兼容面**发图，那家只有原生 `multimodal-generation` 能画；模型名以 `wan…image`/`qwen-image`
+    开头时自动识别已经会改走原生，仍出现这两句就是被手工钉过形状，清掉 `imageShape`；
+  - `HTTP 400` 报 `Cannot determine file type for http://…%2F…` → 参考图被网关转存后路径坏了，
+    走的是万相方言的 `32KB/512` 档；确认自动压缩是开的，或换一张更小的参考图；
+  - `HTTP 503` 报 `No available channel for model … under group …` → **不是插件问题**：
+    这个中转站 token 所在分组没有该模型的渠道，去 new-api 给分组加渠道或把模型从降级链里去掉；
+  - `HTTP 502` → 中转站/上游自身故障（形状怎么改都是它），先拿同一把密钥发一次不带参考图的
+    纯文生图，还是 502 就是那家坏了；
+  - 报错点名 `size` → 选【生图】请求字段兼容 (`image_compat`) = `no_size`。
 - **照片永远是同一处风景**：默认拍脚下。在对话里说「拍晚饭/拍街景/拍特写」，或直接 `/journey_photo 晚饭`。
 - **新指令回「需要上游源码 ≥x.y.z」**：按回复里的指引升级上游
   （打开【上游更新】允许从 npm 更新上游源码 (`allow_upstream_update`) 后 `/journey_update`），不是命令写错了。

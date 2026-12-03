@@ -271,7 +271,25 @@
     "description": "【自拍】参考图自动压缩",
     "type": "bool",
     "default": true,
-    "hint": "打开后超过 600KB 的参考图会压一份（最长边 1024、JPEG）再发给生图接口，原图不动。关掉就原样发送——图太大时有的上游会报 502，或者收下图却不用，人物和参考图对不上。"
+    "hint": "开启后过大的本地角色及同行者参考图会按接口压缩（通常 600KB / 最长边 1024，万相和 Qwen-Image 更严格），不改原图。关闭只跳过预压缩；合成的拼图仍有独立的大小限制。"
+  },
+  "partner_reference": {
+    "description": "【自拍】同行者参考图",
+    "type": "file",
+    "default": [],
+    "file_types": [
+      "png",
+      "jpg",
+      "jpeg",
+      "webp"
+    ],
+    "hint": "可上传多张同行者的照片，仅在 LLM 明确请求两人同框时使用。拼图模式使用第一张可用的角色图和第一张可用的同行者图。"
+  },
+  "partner_reference_collage": {
+    "description": "【自拍】双人参考图合成拼图",
+    "type": "bool",
+    "default": true,
+    "hint": "两人同框依赖参考图时，默认在本地将角色（上）和同行者（下）合成一张参考图。关闭后仅支持可分别接收两人的参考图的接口发送双人参考。"
   },
   "selfie_subject": {
     "description": "【自拍】主体称呼",

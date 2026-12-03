@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from pathlib import Path
 from typing import Any
 
@@ -70,6 +71,8 @@ FIELD_MAP: dict[str, str] = {
     "selfie_enabled": "selfieEnabled",
     "selfie_reference": "selfieReference",
     "selfie_reference_path": "selfieReferencePath",
+    "partner_reference": "partnerReference",
+    "partner_reference_collage": "partnerReferenceCollage",
     "selfie_subject": "selfieSubject",
     "selfie_prompt": "selfiePrompt",
     "selfie_api": "selfieApi",
@@ -107,6 +110,23 @@ COMPAT_FLAGS: dict[str, tuple[bool, bool]] = {
 MAX_REFERENCE_BYTES = 600_000
 MAX_REFERENCE_SIDE = 1024
 REFERENCE_JPEG_QUALITY = 82
+
+# 千问系原生方言（万相 / Qwen-Image）的参考图上限要**严得多**：
+# 官方 API 本身允许到 10 MB 的 data URL，但 Token Plan 那层网关会把偏大的 data URL
+# **先转存成它自己的 OSS 文件**，而转存出来的链接把路径里的 "/" 转义成了 "%2F"，
+# 上游于是报 `Cannot determine file type for http://…%2Fdata-uri%2F….jpg`。
+# 也就是说这是**网关的转存 bug，不是千问的要求**。实测：448px / 20 KB 正常出图；
+# 同一张图压成 1024px / 98 KB 必挂 —— 差别只在大小。
+# 更稳的做法是别用 data URL：【自拍】参考图路径 (`selfie_reference_path`) 填一个
+# **公开可访问的 http(s) URL**（这里对 URL 不压缩，原样交给接口）。
+WAN_REFERENCE_BYTES = 32_000
+WAN_REFERENCE_SIDE = 512
+WAN_REFERENCE_QUALITY = 72
+
+# 与 TS 壳 `adapter/selfie.ts` 的 WAN_MODEL_PATTERN **逐字一致**（测试守着）。
+# 判据分家的后果是「TS 按 wan 方言发、Python 按 openai 那档压图」，两边各自都对、合起来必挂。
+WAN_MODEL_PATTERN = r"^(?:(wan\d|wanx|wan-)[\w.-]*image|qwen[-_.]?image)"
+WAN_MODEL = re.compile(WAN_MODEL_PATTERN, re.IGNORECASE)
 
 PLUGIN_DIR = Path(__file__).resolve().parent
 
@@ -153,18 +173,6 @@ def build_engine_config(
             )
         engine.update(extra_obj)
 
-    # AstrBot 的 file 类型给的是插件根相对路径（files/<字段>/<文件>）；
-    # sidecar 在插件根下运行，但显式转绝对路径更稳。
-    if "selfieReference" in engine or "selfieReferencePath" in engine:
-        refs = engine.get("selfieReference")
-        items = refs if isinstance(refs, list) else [refs] if isinstance(refs, str) else []
-        manual = engine.pop("selfieReferencePath", "")
-        if isinstance(manual, str) and manual.strip():
-            items.append(manual.strip())
-        # 默认压；只有用户显式关掉才不压（旧配置里没有这个键 → 当作压）。
-        shrink = config.get("selfie_reference_shrink", True) is not False
-        engine["selfieReference"] = _resolve_references(items, base_dir or PLUGIN_DIR, log, shrink)
-
     # 上游的拍照门槛看 imageApi；只配了 selfieApi 时也让它过闸。
     if not str(engine.get("imageApi") or "").strip() and str(engine.get("selfieApi") or "").strip():
         engine["imageApi"] = engine["selfieApi"]
@@ -183,6 +191,26 @@ def build_engine_config(
         image_models = _model_list(engine.get("selfieModel"))
     engine["imageModels"] = image_models
     engine["imageModel"] = image_models[0] if image_models else ""
+
+    # AstrBot 的 file 类型给的是插件根相对路径（files/<字段>/<文件>）；
+    # sidecar 在插件根下运行，但显式转绝对路径更稳。
+    # 放在模型名之后：参考图压到多小，取决于这次要走哪种方言（见 _reference_cap）。
+    engine.setdefault("partnerReferenceCollage", True)
+    reference_base = base_dir or PLUGIN_DIR
+    # 默认压；只有用户显式关掉才不压（旧配置里没有这个键 → 当作压）。
+    shrink = config.get("selfie_reference_shrink", True) is not False
+    cap = _reference_cap(image_models + _model_list(engine.get("selfieModel")))
+    if "partnerReference" in engine:
+        engine["partnerReference"] = _resolve_references(
+            engine["partnerReference"], reference_base, log, shrink, cap, cache_key="partner_reference",
+        )
+    if "selfieReference" in engine or "selfieReferencePath" in engine:
+        refs = engine.get("selfieReference")
+        items = refs if isinstance(refs, list) else [refs] if isinstance(refs, str) else []
+        manual = engine.pop("selfieReferencePath", "")
+        if isinstance(manual, str) and manual.strip():
+            items.append(manual.strip())
+        engine["selfieReference"] = _resolve_references(items, reference_base, log, shrink, cap)
 
     return {
         "engine": engine,
@@ -255,7 +283,28 @@ def _migrate_image_compat(config: dict[str, Any], engine: dict[str, Any], log: A
     engine["imageNoResponseFormat"] = drop_format
 
 
-def _resolve_references(value: Any, base_dir: Path, log: Any = None, shrink: bool = True) -> list[str]:
+def _reference_cap(models: list[str]) -> tuple[int, int, int]:
+    """按这次可能走的方言选参考图上限：`(字节, 最长边, JPEG 质量)`。
+
+    降级链里**只要有一个** wan 方言模型就取严的那档：宁可给所有模型都发一张小图，
+    也不要出现「第一档就 400、白烧一次请求」——那档的失败是确定性的，而小图对其他方言
+    只是画质略降（实测 448px 出图的人物一致性没差别）。
+    """
+    for model in models:
+        if WAN_MODEL.search(str(model or "").strip()):
+            return WAN_REFERENCE_BYTES, WAN_REFERENCE_SIDE, WAN_REFERENCE_QUALITY
+    return MAX_REFERENCE_BYTES, MAX_REFERENCE_SIDE, REFERENCE_JPEG_QUALITY
+
+
+def _resolve_references(
+    value: Any,
+    base_dir: Path,
+    log: Any = None,
+    shrink: bool = True,
+    cap: tuple[int, int, int] = (MAX_REFERENCE_BYTES, MAX_REFERENCE_SIDE, REFERENCE_JPEG_QUALITY),
+    *,
+    cache_key: str = "selfie_reference",
+) -> list[str]:
     items = value if isinstance(value, list) else [value] if isinstance(value, str) else []
     out: list[str] = []
     for item in items:
@@ -264,46 +313,90 @@ def _resolve_references(value: Any, base_dir: Path, log: Any = None, shrink: boo
         text = item.strip()
         if text.startswith(("http://", "https://", "data:")):
             out.append(text)
-        elif Path(text).is_absolute():
-            out.append(_shrink_reference(Path(text), base_dir, log, shrink))
         else:
-            out.append(_shrink_reference((base_dir / text).resolve(), base_dir, log, shrink))
+            path = Path(text)
+            if not path.is_absolute():
+                path = (base_dir / path).resolve()
+            out.append(_shrink_reference(path, base_dir, log, shrink, cap, cache_key=cache_key))
     return out
 
 
-def _shrink_reference(path: Path, base_dir: Path, log: Any = None, shrink: bool = True) -> str:
+def _shrink_ladder(side: int, quality: int) -> list[tuple[int, int]]:
+    """这一档的候选 `(最长边, JPEG 质量)`，从默认值往下退。
+
+    只压一次是不够的：细节极多的照片（人群、树叶、噪点）在 512/q72 也能超 32 KB，
+    于是「压过了」但实际仍卡在上限外 —— 而 wan 方言的失败是确定性的（网关转存 → 上游认不出类型）。
+    最后一档实在还超就用它，并留一行警告：宁可小一点，也不要静默发一张超限的图。
+    """
+    steps: list[tuple[int, int]] = [(side, quality)]
+    for q in (max(45, quality - 15), max(45, quality - 27)):
+        if (side, q) not in steps:
+            steps.append((side, q))
+    steps.append((max(320, side * 3 // 4), max(45, quality - 27)))
+    steps.append((max(320, side // 2), 45))
+    return steps
+
+
+def _shrink_reference(
+    path: Path,
+    base_dir: Path,
+    log: Any = None,
+    shrink: bool = True,
+    cap: tuple[int, int, int] = (MAX_REFERENCE_BYTES, MAX_REFERENCE_SIDE, REFERENCE_JPEG_QUALITY),
+    *,
+    cache_key: str = "selfie_reference",
+) -> str:
     """过大的参考图压一份再交给 sidecar（可用 `selfie_reference_shrink` 关掉）。
 
     请求体太大时上游的表现是 502，或者「收下了但不用」——画面里的人物和参考图毫无关系。
-    压到 600 KB 以内、最长边 1024，实际出图效果没差别，请求体却能小一个数量级。
+    默认压到 600 KB 以内、最长边 1024，实际出图效果没差别，请求体却能小一个数量级；
+    千问系原生方言另取 32 KB / 512 那档（见 `WAN_REFERENCE_BYTES` 上方注释）。
     压缩失败（没装 Pillow、文件坏了）就原样返回，不让配置写不出来。
     """
+    cap_bytes, cap_side, cap_quality = cap
     try:
         size = path.stat().st_size
     except OSError:
         return str(path)
-    if not shrink or size <= MAX_REFERENCE_BYTES:
+    if not shrink or size <= cap_bytes:
         return str(path)
     try:
         from PIL import Image  # type: ignore
     except Exception:
         return str(path)
-    cache = base_dir / "files" / "selfie_reference" / "_cache"
+    # WebUI 会递归列出 files/<字段>/；同行者缓存不放进用户上传文件的目录。
+    cache = (
+        base_dir / "files" / "selfie_reference" / "_cache"
+        if cache_key == "selfie_reference" else base_dir / "reference-cache" / cache_key
+    )
+    stamp = int(path.stat().st_mtime)
+    last: Path | None = None
     try:
         cache.mkdir(parents=True, exist_ok=True)
-        stamp = int(path.stat().st_mtime)
-        target = cache / f"{path.stem}-{size}-{stamp}.jpg"
-        if not target.exists() or target.stat().st_size == 0:
-            with Image.open(path) as im:
-                im = im.convert("RGB")
-                im.thumbnail((MAX_REFERENCE_SIDE, MAX_REFERENCE_SIDE), Image.LANCZOS)
-                im.save(target, "JPEG", quality=REFERENCE_JPEG_QUALITY, optimize=True)
-        if callable(getattr(log, "info", None)):
-            log.info(
-                "[world-journey] 参考图偏大（%.1f MB），已压到 %.0f KB 再发给生图接口；原图没动：%s",
-                size / 1e6, target.stat().st_size / 1024, target,
+        for side, quality in _shrink_ladder(cap_side, cap_quality):
+            # 档位写进文件名：换了上限或退到下一档，都不能复用上一档的缓存。
+            target = cache / f"{path.stem}-{size}-{stamp}-{side}x{quality}.jpg"
+            if not target.exists() or target.stat().st_size == 0:
+                with Image.open(path) as im:
+                    im = im.convert("RGB")
+                    im.thumbnail((side, side), Image.LANCZOS)
+                    im.save(target, "JPEG", quality=quality, optimize=True)
+            last = target
+            if target.stat().st_size <= cap_bytes:
+                if callable(getattr(log, "info", None)):
+                    log.info(
+                        "[world-journey] 参考图偏大（%.1f MB），已压到 %.0f KB（最长边 %d，质量 %d）"
+                        "再发给生图接口；原图没动：%s",
+                        size / 1e6, target.stat().st_size / 1024, side, quality, target,
+                    )
+                return str(target)
+        if callable(getattr(log, "warning", None)) and last is not None:
+            log.warning(
+                "[world-journey] 参考图退到最小一档仍有 %.0f KB（上限 %.0f KB），就这样发；"
+                "上游可能认不出或丢掉：%s",
+                last.stat().st_size / 1024, cap_bytes / 1024, last,
             )
-        return str(target)
+        return str(last) if last is not None else str(path)
     except Exception as exc:
         if callable(getattr(log, "warning", None)):
             log.warning("[world-journey] 参考图压缩失败，仍用原图（可能被上游丢弃）：%s", exc)

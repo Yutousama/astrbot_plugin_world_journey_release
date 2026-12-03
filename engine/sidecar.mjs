@@ -4,6 +4,7 @@ import { resolve, join as join11 } from "node:path";
 import { writeFileSync as writeFileSync4 } from "node:fs";
 
 // adapter/bridge.ts
+import { AsyncLocalStorage } from "node:async_hooks";
 import { existsSync as existsSync8, readFileSync as readFileSync6 } from "node:fs";
 import { dirname as dirname5, isAbsolute, join as join9 } from "node:path";
 
@@ -243,13 +244,13 @@ var EventLog = class {
   }
   loadTail() {
     if (!existsSync4(this.file)) return;
-    let text3;
+    let text4;
     try {
-      text3 = readFileSync3(this.file, "utf8");
+      text4 = readFileSync3(this.file, "utf8");
     } catch {
       return;
     }
-    const lines = text3.split("\n").filter((line) => line.trim()).slice(-MEMORY_LIMIT);
+    const lines = text4.split("\n").filter((line) => line.trim()).slice(-MEMORY_LIMIT);
     for (const line of lines) {
       try {
         const raw = JSON.parse(line);
@@ -452,8 +453,8 @@ function findPromptFile(explicit) {
 }
 function readPromptFile(explicit) {
   const path = findPromptFile(explicit);
-  const text3 = readFileSync5(path, "utf8");
-  return { text: text3, path, hadActionSection: text3.includes(ACTION_HEADING) };
+  const text4 = readFileSync5(path, "utf8");
+  return { text: text4, path, hadActionSection: text4.includes(ACTION_HEADING) };
 }
 function stripActionSection(template) {
   const index = template.indexOf(ACTION_HEADING);
@@ -464,8 +465,8 @@ ${CHAT_FOOTER}`,
     stripped: index >= 0
   };
 }
-function sanitizePlatformText(text3) {
-  return text3.replace(/（装了一起听歌可用\s*music_pick）/g, "").replace(/music_pick/g, "").replace(/[ \t]+\n/g, "\n");
+function sanitizePlatformText(text4) {
+  return text4.replace(/（装了一起听歌可用\s*music_pick）/g, "").replace(/music_pick/g, "").replace(/[ \t]+\n/g, "\n");
 }
 var VAR_RE = /\{\{\s*([\w.]+)\s*\}\}/g;
 function buildPrompt(vars, promptPath) {
@@ -476,13 +477,13 @@ function buildPrompt(vars, promptPath) {
     warnings.push("\u4E0A\u6E38 ENV_PROMPT.md \u91CC\u6CA1\u627E\u5230\u300C### \u8EAB\u4F53\u600E\u4E48\u52A8\u300D\uFF0C\u52A8\u4F5C\u6BB5\u53EF\u80FD\u6539\u540D\u4E86\uFF1B\u8BF7\u68C0\u67E5 adapter/prompt.ts\u3002");
   }
   const missing = /* @__PURE__ */ new Set();
-  const text3 = stripped.text.replace(VAR_RE, (whole, name) => {
+  const text4 = stripped.text.replace(VAR_RE, (whole, name) => {
     if (Object.prototype.hasOwnProperty.call(vars, name)) return vars[name] ?? "";
     missing.add(name);
     return whole;
   });
   return {
-    text: sanitizePlatformText(text3),
+    text: sanitizePlatformText(text4),
     missing: [...missing],
     path: file.path,
     warnings
@@ -490,12 +491,109 @@ function buildPrompt(vars, promptPath) {
 }
 
 // adapter/selfie.ts
-import { readFile } from "node:fs/promises";
+import { readFile as readFile2 } from "node:fs/promises";
 import { extname as extname2 } from "node:path";
+
+// adapter/companion-photo.ts
+import { spawn } from "node:child_process";
+import { createHash as createHash2 } from "node:crypto";
+import { readFile } from "node:fs/promises";
+function record(value) {
+  return value && typeof value === "object" && !Array.isArray(value) ? value : {};
+}
+function text(value) {
+  return typeof value === "string" ? value.trim() : "";
+}
+function companionFromState(value, cityId, references) {
+  const pledge = record(record(value).pledge);
+  const arrivedAt = text(pledge.arrivedAt);
+  if (!cityId || pledge.cityId !== cityId || !Number.isFinite(Date.parse(arrivedAt))) return void 0;
+  const rawName = (Array.isArray(pledge.withPets) ? pledge.withPets.map(text).find(Boolean) : "") || text(pledge.withPet);
+  const name = rawName.replace(/[\u0000-\u001f\u007f]/g, "").trim().slice(0, 80);
+  if (!name) return void 0;
+  const pool = [...new Set(references.filter(Boolean))].sort();
+  const seed = JSON.stringify([text(pledge.inviteId), text(pledge.acceptedAt), arrivedAt]);
+  const reference = pool.length ? pool[createHash2("sha256").update(seed).digest().readUInt32BE(0) % pool.length] : void 0;
+  return { name, ...reference ? { reference } : {} };
+}
+async function readCompanionState(path) {
+  try {
+    return JSON.parse((await readFile(path, "utf8")).replace(/^\uFEFF/, ""));
+  } catch {
+    return null;
+  }
+}
+function authoredPhotoText(value) {
+  const prompt = text(value).slice(0, 300).trimEnd();
+  const body = prompt.replace(/^```[\w-]*\s*|\s*```$/g, "").trim().replace(/^(?:prompt|提示词|生图提示词)\s*[:：]\s*/i, "").replace(/^["'“]|["'”]$/g, "").trim();
+  if (body.length < 6 || /^(?:sorry|i cannot|i'm unable|无法|抱歉|对不起|错误|error)/i.test(body)) return "";
+  return prompt;
+}
+async function composeCompanionReference(images, limits) {
+  const python = process.env.JOURNEY_COLLAGE_PYTHON;
+  const script = process.env.JOURNEY_COLLAGE_SCRIPT;
+  if (!python || !script) throw new Error("\u672C\u5730\u62FC\u56FE\u52A9\u624B\u672A\u914D\u7F6E");
+  if (images.length !== 2 || images.some((image) => image.byteLength > 12 * 1024 * 1024)) throw new Error("\u62FC\u56FE\u8F93\u5165\u65E0\u6548\u6216\u8FC7\u5927");
+  const payload = JSON.stringify({ images: images.map((image) => Buffer.from(image).toString("base64")), ...limits });
+  return await new Promise((resolve2, reject) => {
+    const proc = spawn(python, [script], { windowsHide: true, stdio: ["pipe", "pipe", "ignore"] });
+    const chunks = [];
+    let size = 0;
+    const timer = setTimeout(() => proc.kill(), 5e3);
+    proc.once("error", () => {
+      clearTimeout(timer);
+      reject(new Error("\u65E0\u6CD5\u542F\u52A8\u672C\u5730\u62FC\u56FE\u52A9\u624B"));
+    });
+    proc.stdin.on("error", () => {
+    });
+    proc.stdout.on("data", (chunk) => {
+      size += chunk.length;
+      if (size > limits.maxBytes) proc.kill();
+      else chunks.push(chunk);
+    });
+    proc.once("close", (code) => {
+      clearTimeout(timer);
+      if (code !== 0 || size === 0 || size > limits.maxBytes) reject(new Error("\u672C\u5730\u62FC\u56FE\u5931\u8D25\u6216\u8D85\u51FA\u5927\u5C0F\u9650\u5236"));
+      else resolve2(Buffer.concat(chunks));
+    });
+    proc.stdin.end(payload);
+  });
+}
+
+// adapter/portrait-prompt.ts
+function withoutFixedWardrobe(prompt) {
+  const garment = "(?:\u8863\u670D|\u670D\u88C5|\u7A7F\u7740|\u7740\u88C5|\u8863\u7740|\u8863\u7269|\u9020\u578B\u7A7F\u642D|\u7A7F\u642D|\u670D\u9970)";
+  const keep = "(?:\u4FDD\u6301|\u4FDD\u7559|\u6CBF\u7528|\u7167\u642C|\u7167\u6284|\u590D\u523B|\u7EF4\u6301|\u9501\u5B9A)";
+  return prompt.replace(new RegExp(`(\u4FDD\u6301|\u4FDD\u7559|\u7EF4\u6301)([^\u3002\uFF1B;\uFF01!\uFF1F?\\n]{1,90}?)(\u548C|\u4E0E|\u53CA|\u3001)${garment}(?=\u5B8C\u5168\u4E00\u81F4|\u4E0D\u53D8|\u4E00\u81F4|[\uFF0C\u3002\uFF1B,;\\n]|$)`, "g"), "$1$2").replace(new RegExp(`(?<!\u4E0D\u8981)(?<!\u65E0\u9700)(?<!\u4E0D\u5FC5)(?<!\u4E0D)${keep}(?:\u4F4F)?(?:\u539F\u56FE|\u53C2\u8003\u56FE|\u539F\u6765|\u539F\u6709|\u76F8\u540C|\u540C\u6837|\u539F\u672C|\u539F)?(?:\u4E2D|\u91CC)?(?:\u7684)?(?:\u540C\u6B3E|\u539F\u6837)?${garment}(?:\u5B8C\u5168\u4E00\u81F4|\u4E0D\u53D8|\u4E00\u81F4|\u539F\u6837)?(?=[\uFF0C\u3001,\uFF1B;\u3002.!\uFF01?\uFF1F\\n]|$)[\uFF0C\u3001,\uFF1B;]?`, "g"), "").replace(new RegExp(`${garment}(?:\u548C|\u4E0E|\u6309|\u4EE5)(?:\u539F\u56FE|\u53C2\u8003\u56FE)(?:\u4E2D|\u91CC)?(?:\u4E00\u81F4|\u76F8\u540C|\u4E3A\u51C6|\u4E0D\u53D8)[\uFF0C\u3001,\uFF1B;]?`, "g"), "").replace(/(?<!not )\b(?:keep|retain|preserve|reuse|copy|wear)\s+(?:(?:the|their|her|his|original|same|reference)\s+){0,5}(?:outfits?|clothes|clothing|wardrobe)(?:\s+(?:unchanged|the same|from the reference(?: image)?))?[,;]?/gi, "").replace(/只重画背景和姿态[，,；;]?/g, "\u91CD\u753B\u80CC\u666F\u3001\u59FF\u6001\u548C\u8863\u7740\uFF0C").replace(/(^|\n)[，、,；;。 ]+/g, "$1").trim();
+}
+function dressForTemperature(temp) {
+  if (temp <= 2) return "\u539A\u7FBD\u7ED2\u670D\u6216\u539A\u68C9\u670D\uFF0C\u914D\u4FDD\u6696\u5185\u642D";
+  if (temp <= 10) return "\u4FDD\u6696\u5916\u5957\u6216\u5927\u8863\uFF0C\u642D\u914D\u6BDB\u8863\u6216\u5176\u4ED6\u4FDD\u6696\u5185\u642D";
+  if (temp <= 17) return "\u957F\u8896\u53E0\u7A7F\uFF0C\u642D\u914D\u8584\u5916\u5957\u6216\u9488\u7EC7\u886B";
+  if (temp <= 24) return "\u957F\u8896\u6216\u8F7B\u4FBF\u8863\u7740\uFF0C\u6309\u5BA4\u5185\u5916\u73AF\u5883\u51B3\u5B9A\u662F\u5426\u52A0\u8584\u5916\u5957";
+  return "\u8F7B\u8584\u900F\u6C14\u7684\u8863\u7269";
+}
+function portraitDirection(prompt, facts = {}, hasReference = true) {
+  const { place, clock, weather, mood } = facts;
+  const hour = clock && /^\d{2}:\d{2}$/.test(clock) ? Number(clock.slice(0, 2)) : void 0;
+  const daylit = facts.daylit ?? (hour === void 0 ? void 0 : hour >= 7 && hour < 18);
+  const forecast = daylit === void 0 ? void 0 : (daylit ? /(?:白天|日间)\s*(-?\d+(?:\.\d+)?)\s*(?:℃|°C)/i : /(?:夜里|夜间|晚上)\s*(-?\d+(?:\.\d+)?)\s*(?:℃|°C)/i).exec(weather ?? "");
+  const temp = forecast ? Number(forecast[1]) : void 0;
+  const context = [place, clock ? `\u5F53\u5730 ${clock}` : "", weather?.replace(/^天气[:：]\s*/, "")].filter(Boolean).join("\uFF0C");
+  const hint = temp === void 0 ? "" : `\uFF0C\u6309${daylit ? "\u767D\u5929" : "\u591C\u95F4"}\u9884\u62A5 ${temp}\u2103 \u53EF\u9009${dressForTemperature(temp)}`;
+  return `${withoutFixedWardrobe(prompt)}
+\u670D\u88C5\u6309${context ? `\u62CD\u6444\u6761\u4EF6\uFF08${context}\uFF09` : "\u753B\u9762\u6240\u8FF0\u7684\u5730\u70B9\u3001\u65F6\u6BB5\u548C\u5929\u6C14"}\u53CA\u5BA4\u5185\u5916\u6D3B\u52A8\u642D\u914D${hint}\u3002${hasReference ? "\u53C2\u8003\u56FE\u53EA\u7528\u4E8E\u8FA8\u8BA4\u89D2\u8272\uFF0C\u4E0D\u8981\u6C42\u6CBF\u7528\u8863\u670D\u3002" : ""}
+\u8868\u60C5\u6309${mood ? `\u5DF2\u77E5\u5FC3\u60C5\uFF08${mood}\uFF09\u3001` : ""}\u672C\u6B21\u63CF\u8FF0\u4E2D\u7684\u60C5\u7EEA\u3001\u52A8\u4F5C\u548C\u4E92\u52A8\u81EA\u7136\u53D8\u5316\uFF1B\u6CA1\u6709\u60C5\u7EEA\u7EBF\u7D22\u65F6\u6309\u573A\u666F\u81EA\u7136\u8868\u73B0\uFF0C\u4E0D\u56FA\u5B9A\u5FAE\u7B11\u3002${hasReference ? "\u4E0D\u7167\u642C\u53C2\u8003\u56FE\u4E2D\u7684\u8868\u60C5\u3002" : ""}`;
+}
+
+// adapter/selfie.ts
 var SHAPES = ["grok", "openai", "relay", "generation", "wan"];
+var WAN_MODEL_PATTERN = "^(?:(wan\\d|wanx|wan-)[\\w.-]*image|qwen[-_.]?image)";
+var WAN_MODEL = new RegExp(WAN_MODEL_PATTERN, "i");
 var MODEL_SHAPES = [
   [/grok|imagine/i, "grok"],
-  [/^(dall-?e|gpt-image|chatgpt-image)/i, "openai"]
+  [/^(dall-?e|gpt-image|chatgpt-image)/i, "openai"],
+  [WAN_MODEL, "wan"]
 ];
 function modelShapeHint(model) {
   const name = (model ?? "").trim();
@@ -551,6 +649,57 @@ function describeShape(shape, model) {
 function shapeIsAuto(value) {
   const raw = (value ?? "").trim().toLowerCase();
   return !raw || raw === "auto" || !SHAPES.includes(raw);
+}
+function supportsDualReference(shape, model) {
+  return shape === "grok" || shape === "openai" && !/^dall-?e/i.test(model) || shape === "wan" && QWEN_IMAGE_MODEL.test(model);
+}
+function neutralCompanionScene(prompt) {
+  return prompt.replace(/^一张真实旅行照片：/, "").replace(/(?:画面里(?:没有人物|有一个人|只有这一个人|没有其他人)|视角像路过的人|胶片质感|远处有几个观众|远处散着几个很小的行人)[^。！？\n]*[。！？]?/g, "").trim();
+}
+function withNoTextGuard(prompt) {
+  const noText = /(?:没有|不出现|不要)(?:可读)?文字|\bno (?:readable )?text\b/i.test(prompt);
+  const noWatermark = /(?:没有|不出现|不要)(?:[^。\n]{0,22})水印|\bno (?:[^.\n]{0,32})watermarks?\b/i.test(prompt);
+  const noBorder = /(?:没有|不出现|不要)(?:[^。\n]{0,27})边框|\bno (?:[^.\n]{0,32})borders?\b/i.test(prompt);
+  const missing = [!noText && "\u6587\u5B57", !noWatermark && "\u6C34\u5370", !noBorder && "\u8FB9\u6846"].filter(Boolean);
+  return [prompt, missing.length ? `\u753B\u9762\u6CA1\u6709${missing.join("\u3001")}\u3002` : ""].filter(Boolean).join("\n");
+}
+function twoPersonPrompt(prompt, name, collage) {
+  const assignment = collage ? "\u5355\u5F20\u53C2\u8003\u56FE\u5305\u542B\u4E24\u79CD\u4E0D\u540C\u7684\u89D2\u8272\u5916\u8C8C\uFF0C\u662F\u672C\u4EBA\u548C\u65C5\u4F34\u5404\u81EA\u7684\u53C2\u8003\u3002" : `\u7B2C\u4E00\u5F20\u53C2\u8003\u56FE\u662F\u672C\u4EBA\uFF0C\u7B2C\u4E8C\u5F20\u662F${name}\u7684\u5916\u8C8C\u53C2\u8003\u3002`;
+  return `${prompt}
+\u753B\u9762\u4E2D\u662F\u672C\u4EBA\u548C${name}\u4E24\u4F4D\u3002${assignment}\u4E24\u4F4D\u5206\u522B\u4FDD\u7559\u5404\u81EA\u53C2\u8003\u5F62\u8C61\u7684\u8138\u578B\u3001\u4E94\u5B98\u3001\u53D1\u578B\u3001\u53D1\u8272\u548C\u6807\u5FD7\u6027\u7279\u5F81\uFF0C\u4E0D\u8981\u4E92\u6362\u6216\u878D\u5408\u3002\u5728\u540C\u4E00\u573A\u666F\u81EA\u7136\u5408\u5F71\uFF0C\u4E0D\u6CBF\u7528\u53C2\u8003\u56FE\u5E03\u5C40\u3002`;
+}
+function twoSelfPrompt(prompt, companion, roleDescription) {
+  const identity = roleDescription === void 0 ? "\u6240\u7ED9\u7684\u5355\u5F20\u53C2\u8003\u56FE\u540C\u65F6\u4F5C\u4E3A\u4E24\u4F4D\u89D2\u8272\u7684\u5916\u8C8C\u53C2\u8003\u3002" : roleDescription.trim() ? `\u4E24\u4F4D\u5747\u4F7F\u7528\u540C\u4E00\u89D2\u8272\u8BBE\u5B9A\uFF1A${roleDescription.trim()}\u3002` : "";
+  return `${prompt}
+\u753B\u9762\u4E2D\u4E00\u4F4D\u662F\u672C\u4EBA\uFF0C\u53E6\u4E00\u4F4D\u4EE3\u8868${companion}\uFF1B\u4E24\u4F4D\u90FD\u4F7F\u7528\u672C\u4EBA\u7684\u5916\u8C8C\u9020\u578B\u3002${identity}`;
+}
+var DualReferenceUnsupported = class extends Error {
+};
+function isDualUnsupported(detail) {
+  return /multi(?:ple)?[-_ ]?(?:input[-_ ]?)?(?:images?|references?)[^.。\n]{0,60}(?:not (?:supported|allowed)|unsupported)/i.test(detail) || /(?:does not support|cannot accept|unsupported)[^.。\n]{0,50}multi(?:ple)?[-_ ]?(?:input[-_ ]?)?(?:images?|references?)/i.test(detail) || /(?:only (?:accepts? |supports? |allows? )?(?:a single|one|1)|(?:at most|no more than) (?:one|1))\s+(?:input )?(?:images?|references?)\b/i.test(detail) || /max(?:imum)?(?: number of)? (?:input )?(?:images?|references?)\s*(?:is|[:=])\s*(?:one|1)\b/i.test(detail) || /(?:unknown|unrecognized|unexpected|unsupported) (?:field|parameter|argument)\s*[:=]?\s*["'`]?images\b/i.test(detail) || /(?:仅|只)(?:能|支持|接受|允许)?(?:输入|上传|使用)?一张(?:图|参考图)|不支持(?:输入)?多(?:张)?(?:图|参考图)/.test(detail);
+}
+function editResponseError(status, detail, dual, hint = "") {
+  const message = `\u81EA\u62CD\u63A5\u53E3 HTTP ${status}${detail ? `\uFF1A${detail}` : ""}${hint}`;
+  return dual && [400, 415, 422, 501].includes(status) && isDualUnsupported(detail) ? new DualReferenceUnsupported(message) : new Error(message);
+}
+async function tryCompanionReference(ref, fetchImpl) {
+  try {
+    const reference = await loadReference(ref, fetchImpl);
+    return sniffImage(reference.bytes) ? reference : void 0;
+  } catch {
+    return void 0;
+  }
+}
+async function tryCompanionCollage(primary, companion, small, compose) {
+  const limits = small ? { maxSide: 512, maxBytes: 32e3 } : { maxSide: 1024, maxBytes: 6e5 };
+  try {
+    const bytes = await compose([primary.bytes, companion.bytes], limits);
+    if (bytes.length <= limits.maxBytes && sniffImage(bytes) === "image/jpeg") {
+      return { bytes, mime: "image/jpeg", name: "companion-reference.jpg" };
+    }
+  } catch {
+  }
+  return void 0;
 }
 function hostOf(api) {
   try {
@@ -689,8 +838,8 @@ function systemClock() {
 }
 function labelFor(minutes) {
   let label = TIME_OF_DAY[0][1];
-  for (const [start, text3] of TIME_OF_DAY) {
-    if (minutes >= start) label = text3;
+  for (const [start, text4] of TIME_OF_DAY) {
+    if (minutes >= start) label = text4;
     else break;
   }
   return label;
@@ -729,10 +878,10 @@ var LEGACY_SELFIE_TEMPLATE = [
   "\u771F\u5B9E\u624B\u673A\u81EA\u62CD\u8D28\u611F\uFF0C\u81EA\u7136\u5149\uFF0C\u8F7B\u5FAE\u624B\u6301\u611F\uFF1B\u753B\u9762\u91CC\u53EA\u6709{subject}\u4E00\u4E2A\u4EBA\uFF0C\u6CA1\u6709\u6587\u5B57\u3001\u6C34\u5370\u3001\u8FB9\u6846\u3002"
 ].join("\n");
 function isBuiltInTemplate(value) {
-  const text3 = (value ?? "").trim();
-  if (!text3) return true;
+  const text4 = (value ?? "").trim();
+  if (!text4) return true;
   return [DEFAULT_PROMPT, DEFAULT_GROK_PROMPT, LEGACY_SELFIE_TEMPLATE].some(
-    (template) => template.trim() === text3
+    (template) => template.trim() === text4
   );
 }
 function escapePattern(value) {
@@ -753,7 +902,8 @@ function installPhotoProxy(opts, log, fetchImpl = globalThis.fetch) {
     ...selfieShapes.map((s) => referenceLimit(s.shape))
   ) : 1;
   const shapeActive = sceneShapes.some((s) => s.shape === "grok");
-  if (!selfie && !scene && models.length < 2 && !compatActive && !shapeActive) return { uninstall: () => {
+  const legacyActive = selfie || scene || models.length >= 2 || compatActive || shapeActive;
+  if (!legacyActive && !opts.photoContext) return { uninstall: () => {
   }, fetch: fetchImpl };
   if (selfie && selfie.references.length === 0) {
     log.warn("\u81EA\u62CD\u5DF2\u5F00\u542F\uFF0C\u4F46\u6CA1\u6709\u53C2\u8003\u56FE\uFF1B\u7167\u7247\u4F1A\u5931\u8D25\u800C\u4E0D\u662F\u9000\u56DE\u7A7A\u955C\u3002\u8BF7\u5728\u63D2\u4EF6\u914D\u7F6E\u91CC\u4E0A\u4F20 selfie_reference\u3002");
@@ -765,52 +915,128 @@ function installPhotoProxy(opts, log, fetchImpl = globalThis.fetch) {
     const body = parseJsonBody(init?.body);
     const prompt = typeof body?.prompt === "string" ? body.prompt : "";
     if (!body || !prompt) return original(input, init);
-    const selfieModels = selfie ? modelListOf(selfie.model) : [];
-    const fallbackModel = stringOf(body.model).trim() || "gpt-image-1";
-    const candidates = selfie ? selfieModels.length ? selfieModels : [fallbackModel] : models.length ? models : [fallbackModel];
+    const context = opts.photoContext?.();
+    const authored = Boolean(context?.authoredPrompt);
+    const companion = context?.cast === "auto" ? context.companion : void 0;
+    const explicitCast = context?.cast === "scene" || context?.cast === "solo";
+    if (!legacyActive && !authored && !companion && !explicitCast && !opts.hasTextCast?.()) return original(input, init);
+    const self = context?.cast === "scene" ? null : selfie;
+    let edit = self;
     let references = [];
-    let clock;
-    if (selfie || scene) {
-      if (selfie) {
-        try {
-          references = await loadSelfieReferences(selfie, referenceCap, original);
-        } catch (e) {
-          const message2 = errText(e);
-          log.warn(`\u81EA\u62CD\u751F\u56FE\u5931\u8D25\uFF1A${message2}`);
-          return jsonResponse({ error: { message: message2 } }, 502);
+    let companionReference;
+    if (companion) {
+      if (self) {
+        for (const ref of self.references.filter(Boolean)) {
+          const loaded = await tryCompanionReference(ref, original);
+          if (loaded) {
+            references = [loaded];
+            break;
+          }
         }
       }
+      if (references.length && companion.reference) {
+        companionReference = await tryCompanionReference(companion.reference, original);
+      }
+      if (!references.length) edit = null;
+    } else if (edit) {
       try {
-        clock = await opts.clock?.() ?? void 0;
-      } catch {
-        clock = void 0;
+        references = await loadSelfieReferences(edit, referenceCap, original);
+      } catch (e) {
+        const message2 = errText(e);
+        log.warn(`\u81EA\u62CD\u751F\u56FE\u5931\u8D25\uFF1A${message2}`);
+        return jsonResponse({ error: { message: message2 } }, 502);
       }
     }
-    const scenePrompt = scene ? renderImagePrompt(prompt, {
-      subject: scene.subject ?? "",
-      promptTemplate: scene.promptTemplate,
-      style: scene.style
-    }, clock) : prompt;
-    if (scene && !selfie) logPrompt(log, "scene", scenePrompt);
+    const fallbackModel = stringOf(body.model).trim() || "gpt-image-1";
+    const candidates = edit ? modelListOf(edit.model) : models;
+    const attempts = candidates.length ? candidates : [fallbackModel];
+    const compiled = (authored ? context?.legacyAuthoredPrompt : void 0) ?? prompt;
+    let outgoingPrompt = compiled;
+    let clock;
+    if (!authored && context && (companion || explicitCast && !edit)) {
+      const fallback = await context.buildFallback?.().catch(() => void 0);
+      const clean = neutralCompanionScene(fallback?.trim() || prompt);
+      outgoingPrompt = withNoTextGuard(clean);
+    }
+    if (context?.cast === "scene") outgoingPrompt += "\n\u51FA\u955C\u8981\u6C42\uFF1A\u53EA\u63CF\u7ED8\u573A\u666F\uFF0C\u4E0D\u51FA\u73B0\u4EBA\u7269\u3002";
+    if (context?.cast === "solo" && (authored || !edit)) {
+      const role = !edit ? context.roleDescription.trim() : "";
+      outgoingPrompt += `
+\u51FA\u955C\u8981\u6C42\uFF1A\u53EA\u63CF\u7ED8\u672C\u4EBA\u4E00\u4F4D\u89D2\u8272\uFF0C\u4E0D\u51FA\u73B0\u5176\u4ED6\u4EBA\u3002${role ? `\u672C\u4EBA\u8BBE\u5B9A\uFF1A${role}\u3002` : ""}`;
+    }
+    if (companion && context) {
+      if (!edit) outgoingPrompt = twoSelfPrompt(outgoingPrompt, companion.name, context.roleDescription);
+    } else if (!authored && (!explicitCast || edit)) {
+      if (edit || scene) {
+        try {
+          clock = await opts.clock?.() ?? void 0;
+        } catch {
+        }
+      }
+      if (!edit && scene) {
+        outgoingPrompt = renderImagePrompt(prompt, {
+          subject: scene.subject ?? "",
+          promptTemplate: scene.promptTemplate,
+          style: scene.style
+        }, clock);
+        logPrompt(log, "scene", outgoingPrompt);
+      }
+    }
+    const portrait = Boolean(edit || companion || context?.cast === "solo" || context?.cast !== "scene" && !scene && opts.hasTextCast?.());
+    const facts = portrait ? await opts.portraitFacts?.().catch(() => void 0) : void 0;
     const failures = [];
-    for (const model of candidates) {
+    const collages = /* @__PURE__ */ new Map();
+    let singleRetryUsed = false;
+    for (const model of attempts) {
       try {
-        if (selfie) {
-          const attempt = shapeFor(selfie, model);
-          const result = await generateSelfieWithModel(
-            selfie,
+        if (edit) {
+          const attempt = shapeFor(edit, model);
+          const generate = (refs, finalPrompt) => generateSelfieWithModel(
+            edit,
             attempt,
             model,
             body,
             prompt,
             original,
             log,
-            references.slice(0, referenceLimit(attempt.shape)),
-            clock
+            refs,
+            clock,
+            finalPrompt,
+            Boolean(companion),
+            facts
           );
+          if (!companion || !context) {
+            const soloPrompt = context?.cast === "solo" && !authored ? `${renderImagePrompt(neutralCompanionScene(prompt), edit, clock)}
+\u51FA\u955C\u8981\u6C42\uFF1A\u53EA\u63CF\u7ED8\u672C\u4EBA\u4E00\u4F4D\u89D2\u8272\uFF0C\u4E0D\u51FA\u73B0\u5176\u4ED6\u4EBA\u3002` : void 0;
+            const result2 = await generate(references.slice(0, referenceLimit(attempt.shape)), authored ? outgoingPrompt : soloPrompt);
+            return jsonResponse({ data: [result2] });
+          }
+          const primary = references[0];
+          const single = () => generate([primary], twoSelfPrompt(outgoingPrompt, companion.name));
+          let result;
+          if (context.collage && companionReference) {
+            const small = attempt.shape === "wan";
+            let collage = collages.get(small);
+            if (!collage) {
+              collage = tryCompanionCollage(primary, companionReference, small, opts.composeCompanionReference ?? composeCompanionReference);
+              collages.set(small, collage);
+            }
+            const reference = await collage;
+            result = reference ? await generate([reference], twoPersonPrompt(outgoingPrompt, companion.name, true)) : await single();
+          } else if (!context.collage && companionReference && supportsDualReference(attempt.shape, model)) {
+            try {
+              result = await generate([primary, companionReference], twoPersonPrompt(outgoingPrompt, companion.name, false));
+            } catch (e) {
+              if (singleRetryUsed || !(e instanceof DualReferenceUnsupported)) throw e;
+              singleRetryUsed = true;
+              result = await single();
+            }
+          } else {
+            result = await single();
+          }
           return jsonResponse({ data: [result] });
         }
-        const outgoing = scene ? { ...body, prompt: scenePrompt } : { ...body };
+        const outgoing = { ...body, prompt: portrait ? portraitDirection(outgoingPrompt, facts, false) : outgoingPrompt };
         if (shapeFor(sceneInput, model).shape === "grok") applyGrokShape(outgoing, (opts.quality ?? "").trim());
         applyCompat(outgoing, compat);
         const res = await replayWithModel(
@@ -828,8 +1054,8 @@ function installPhotoProxy(opts, log, fetchImpl = globalThis.fetch) {
       } catch (e) {
         const why = errText(e);
         failures.push(`${model}\uFF1A${why}`);
-        if (selfie) log.warn(`\u81EA\u62CD\u6A21\u578B ${model} \u5931\u8D25\uFF1A${why}`);
-        if (!selfie) throw e;
+        if (edit) log.warn(`\u81EA\u62CD\u6A21\u578B ${model} \u5931\u8D25\uFF1A${why}`);
+        if (!edit && !companion) throw e;
       }
     }
     const message = candidates.length > 1 ? `\u6240\u6709\u751F\u56FE\u6A21\u578B\u90FD\u5931\u8D25\u4E86\uFF08${failures.join("\uFF1B")}\uFF09` : failures[0] ?? "\u751F\u56FE\u5931\u8D25";
@@ -846,7 +1072,7 @@ function installPhotoProxy(opts, log, fetchImpl = globalThis.fetch) {
 }
 async function generateSelfieBytes(prompt, opts, fetchImpl = globalThis.fetch, log = { info: () => {
 }, warn: () => {
-} }, clock) {
+} }, clock, facts) {
   const models = modelListOf(opts.model);
   const candidates = models.length ? models : ["gpt-image-1"];
   const shapeForModel = (model) => resolveImageShape(shapeIsAuto(opts.shape) ? { ...opts, model } : opts);
@@ -870,7 +1096,10 @@ async function generateSelfieBytes(prompt, opts, fetchImpl = globalThis.fetch, l
         fetchImpl,
         log,
         references.slice(0, referenceLimit(attempt.shape)),
-        clock
+        clock,
+        void 0,
+        false,
+        facts
       );
       break;
     } catch (e) {
@@ -987,12 +1216,14 @@ async function postJsonWithHint(url, headers, payload, fetchImpl, timeoutMs, api
     throw hint ? new Error(`${errText(e)}${hint}`) : e;
   }
 }
-async function generateSelfieWithModel(opts, shape, model, upstreamBody, originalPrompt, fetchImpl, log, references, clock) {
+async function generateSelfieWithModel(opts, shape, model, upstreamBody, originalPrompt, fetchImpl, log, references, clock, finalPrompt, companionPhoto = false, facts) {
   const api = opts.api.trim().replace(/\/+$/, "");
   if (!api) throw new Error("\u81EA\u62CD\u751F\u56FE\u63A5\u53E3\u6CA1\u586B\uFF08selfie_api / image_api\uFF09");
   if (!references.length) throw new Error("\u6CA1\u6709\u53C2\u8003\u56FE\uFF1A\u8BF7\u5728\u63D2\u4EF6\u914D\u7F6E\u91CC\u4E0A\u4F20 selfie_reference");
   const reference = references[0];
-  const prompt = renderImagePrompt(originalPrompt, opts, clock);
+  const base = finalPrompt ?? renderImagePrompt(originalPrompt, opts, clock);
+  const identity = companionPhoto ? "" : "\n\u672C\u4EBA\u4FDD\u7559\u53C2\u8003\u5F62\u8C61\u7684\u8138\u578B\u3001\u4E94\u5B98\u3001\u53D1\u578B\u3001\u53D1\u8272\u548C\u6807\u5FD7\u6027\u7279\u5F81\u3002";
+  const prompt = portraitDirection(base + identity, facts ?? { clock });
   logPrompt(log, `selfie-${shape.shape}`, prompt);
   const timeoutMs = opts.timeoutMs ?? 12e4;
   let size = opts.size.trim() || stringOf(upstreamBody.size) || "1024x1024";
@@ -1002,8 +1233,9 @@ async function generateSelfieWithModel(opts, shape, model, upstreamBody, origina
   }
   const headers = {};
   if (opts.key.trim()) headers.authorization = `Bearer ${opts.key.trim()}`;
+  const dual = companionPhoto && references.length === 2;
   if (shape.shape === "wan") {
-    return await generateNative(opts, api, model, size, prompt, reference, headers, fetchImpl, log, timeoutMs);
+    return await generateNative(opts, api, model, size, prompt, references, headers, fetchImpl, log, timeoutMs, dual);
   }
   if (shape.shape === "grok") {
     const images = references.map((ref) => ({ url: dataUrlOf(ref), type: "image_url" }));
@@ -1015,7 +1247,7 @@ async function generateSelfieWithModel(opts, shape, model, upstreamBody, origina
     const res2 = await postJsonWithHint(`${api}/images/edits`, headers, payload, fetchImpl, timeoutMs, api);
     if (!res2.ok) {
       const detail = (await res2.text()).slice(0, 500);
-      throw new Error(`\u81EA\u62CD\u63A5\u53E3 HTTP ${res2.status}${detail ? `\uFF1A${detail}` : ""}${proxyHint(api)}`);
+      throw editResponseError(res2.status, detail, dual, proxyHint(api));
     }
     log.info(`\u81EA\u62CD\u63A5\u53E3\u54CD\u5E94\uFF1AHTTP ${res2.status}\uFF08grok\uFF09\uFF0Ccontent-length=${res2.headers.get("content-length") ?? "?"}`);
     const image2 = parseImagePayload(await readJson(res2, log));
@@ -1064,10 +1296,14 @@ async function generateSelfieWithModel(opts, shape, model, upstreamBody, origina
     form.set("n", "1");
     if (size && opts.noSize !== true) form.set("size", size);
     if (opts.noResponseFormat !== true) form.set("response_format", "b64_json");
-    form.set("image", new Blob([reference.bytes], { type: reference.mime }), reference.name);
+    if (dual) {
+      for (const ref of references) form.append("image[]", new Blob([ref.bytes], { type: ref.mime }), ref.name);
+    } else {
+      form.set("image", new Blob([reference.bytes], { type: reference.mime }), reference.name);
+    }
     res = await fetchImpl(`${api}/images/edits`, { method: "POST", headers, body: form });
     const retryable = res.status === 415 || res.status >= 500 || res.status === 400 || res.status === 422;
-    if (retryable) {
+    if (retryable && !companionPhoto) {
       const peek = await res.clone().text().catch(() => "");
       if (res.status >= 500 || res.status === 415 || /multipart|content-type|application\/json|image|图片/i.test(peek)) {
         res = await postEditJson();
@@ -1076,7 +1312,7 @@ async function generateSelfieWithModel(opts, shape, model, upstreamBody, origina
   }
   if (!res.ok) {
     const detail = (await res.text()).slice(0, 500);
-    throw new Error(`\u81EA\u62CD\u63A5\u53E3 HTTP ${res.status}${detail ? `\uFF1A${detail}` : ""}`);
+    throw editResponseError(res.status, detail, dual);
   }
   log.info(`\u81EA\u62CD\u63A5\u53E3\u54CD\u5E94\uFF1AHTTP ${res.status}\uFF08edit\uFF09\uFF0Ccontent-length=${res.headers.get("content-length") ?? "?"}`);
   const image = parseImagePayload(await readJson(res, log));
@@ -1113,14 +1349,14 @@ function shouldKeepResponse(status, detail) {
 }
 async function peekError(res) {
   try {
-    const text3 = (await res.clone().text()).slice(0, 500);
+    const text4 = (await res.clone().text()).slice(0, 500);
     try {
-      const o = JSON.parse(text3);
+      const o = JSON.parse(text4);
       const msg = typeof o.error === "object" && o.error ? o.error.message : o.message ?? o.error;
       if (typeof msg === "string" && msg.trim()) return msg.trim().slice(0, 200);
     } catch {
     }
-    return text3.replace(/\s+/g, " ").trim().slice(0, 200);
+    return text4.replace(/\s+/g, " ").trim().slice(0, 200);
   } catch {
     return "";
   }
@@ -1138,21 +1374,26 @@ function modelListOf(value) {
   }
   return out;
 }
-async function generateNative(opts, api, model, size, prompt, reference, headers, fetchImpl, log, timeoutMs = 12e4) {
+async function generateNative(opts, api, model, size, prompt, references, headers, fetchImpl, log, timeoutMs = 12e4, dual = false) {
   const nativeUrl = (opts.nativeUrl ?? "").trim() || `${new URL(api).origin}/api/v1/services/aigc/multimodal-generation/generation`;
-  const dataUrl = `data:${reference.mime};base64,${Buffer.from(reference.bytes).toString("base64")}`;
+  const qwenImage = QWEN_IMAGE_MODEL.test(model.trim());
   const parameters = {
     n: 1,
     watermark: false,
     thinking_mode: false
   };
-  if (size && opts.noSize !== true) parameters.size = nativeSize(size);
+  const sized = nativeSize(size, model);
+  if (sized && opts.noSize !== true) parameters.size = sized;
+  if (qwenImage && opts.noResponseFormat !== true) parameters.response_format = "b64_json";
+  log.info(
+    `\u539F\u751F\u65B9\u8A00 ${model}\uFF1A\u5C3A\u5BF8 ${sized && opts.noSize !== true ? sized : "\uFF08\u6A21\u578B\u81EA\u9009\uFF09"}\uFF0C\u8FD4\u56DE ${parameters.response_format === "b64_json" ? "b64_json" : "url"}`
+  );
   const payload = {
     model,
     input: {
       messages: [{
         role: "user",
-        content: [{ image: dataUrl }, { text: prompt }]
+        content: [...references.map((ref) => ({ image: dataUrlOf(ref) })), { text: prompt }]
       }]
     },
     parameters
@@ -1161,19 +1402,33 @@ async function generateNative(opts, api, model, size, prompt, reference, headers
   log.info(`\u81EA\u62CD\u63A5\u53E3\u54CD\u5E94\uFF1AHTTP ${res.status}\uFF08native\uFF09\uFF0Ccontent-length=${res.headers.get("content-length") ?? "?"}`);
   if (!res.ok) {
     const detail = (await res.text()).slice(0, 500);
-    throw new Error(`\u81EA\u62CD\u63A5\u53E3 HTTP ${res.status}${detail ? `\uFF1A${detail}` : ""}`);
+    throw editResponseError(res.status, detail, dual);
   }
   const parsed = await readJson(res, log);
+  if (dual && parsed && typeof parsed === "object" && !("output" in parsed)) {
+    const detail = stringOf(parsed.message);
+    if (isDualUnsupported(detail)) throw new DualReferenceUnsupported(detail);
+  }
   const image = extractNativeImage(parsed);
   logSelfieImage(image, log);
   return image;
 }
-function nativeSize(size) {
+var QWEN_IMAGE_MODEL = /^qwen[-_.]?image/i;
+function nativeSize(size, model) {
   const value = size.trim();
-  if (!value) return "1K";
-  if (value === "1024x1024") return "1K";
-  if (value === "2048x2048") return "2K";
-  return value;
+  if (!QWEN_IMAGE_MODEL.test(model.trim())) {
+    if (!value) return "1K";
+    if (/^1024x1024$/i.test(value)) return "1K";
+    if (/^2048x2048$/i.test(value)) return "2K";
+    return value;
+  }
+  const m = /^(\d{3,5})\s*[x×*]\s*(\d{3,5})$/i.exec(value);
+  if (!m) return "";
+  const w = Number(m[1]);
+  const h = Number(m[2]);
+  const ratio = Math.max(w, h) / Math.min(w, h);
+  if (w * h < 512 * 512 || w * h > 2048 * 2048 || ratio > 8) return "";
+  return `${w}*${h}`;
 }
 function extractNativeImage(payload) {
   const root = payload;
@@ -1223,7 +1478,7 @@ async function loadReference(ref, fetchImpl) {
     bytes = new Uint8Array(Buffer.from(m[2], "base64"));
     name = "reference";
   } else {
-    bytes = new Uint8Array(await readFile(ref));
+    bytes = new Uint8Array(await readFile2(ref));
     name = lastPathName(ref) || "reference";
   }
   if (!bytes.length) throw new Error("\u53C2\u8003\u56FE\u662F\u7A7A\u7684");
@@ -1263,12 +1518,12 @@ async function postJson(url, headers, payload, fetchImpl, timeoutMs = 12e4) {
   });
 }
 async function readJson(res, log) {
-  const text3 = await res.text();
-  log?.info(`\u81EA\u62CD\u54CD\u5E94\u4F53\uFF1A${text3.length} \u5B57\u7B26`);
+  const text4 = await res.text();
+  log?.info(`\u81EA\u62CD\u54CD\u5E94\u4F53\uFF1A${text4.length} \u5B57\u7B26`);
   try {
-    return JSON.parse(text3);
+    return JSON.parse(text4);
   } catch {
-    throw new Error(`\u81EA\u62CD\u63A5\u53E3\u8FD4\u56DE\u7684\u4E0D\u662F JSON\uFF08HTTP ${res.status}\uFF09\uFF1A${text3.slice(0, 200)}`);
+    throw new Error(`\u81EA\u62CD\u63A5\u53E3\u8FD4\u56DE\u7684\u4E0D\u662F JSON\uFF08HTTP ${res.status}\uFF09\uFF1A${text4.slice(0, 200)}`);
   }
 }
 function logSelfieImage(image, log) {
@@ -1337,6 +1592,7 @@ async function importPhotoHelpers(root) {
   const cityIdOf = await loadCityIdLookup(root);
   return {
     photoPrompt,
+    ...typeof mod.sceneSun === "function" ? { sceneSun: mod.sceneSun } : {},
     spotFromBeat,
     ...cityIdOf ? { cityIdOf } : {}
   };
@@ -1371,12 +1627,12 @@ async function buildScenePrompt(snapshot, styleOrOptions, maybeOptions) {
   const onRoad = snapshot.mode === "traveling" && leg !== null;
   const pastHalf = onRoad && progressPastHalf(leg?.progress);
   const useDest = onRoad && pastHalf;
-  const city = useDest ? text(leg?.to) || text(place?.name) : text(place?.name);
+  const city = useDest ? text2(leg?.to) || text2(place?.name) : text2(place?.name);
   if (!city) throw new Error("\u5FEB\u7167\u91CC\u6CA1\u6709\u53EF\u7528\u7684\u57CE\u5E02\u540D");
-  const cityId = useDest ? helpers.cityIdOf?.(text(leg?.to)) ?? "" : text(place?.id);
+  const cityId = useDest ? helpers.cityIdOf?.(text2(leg?.to)) ?? "" : text2(place?.id);
   const spot = onRoad ? "" : spotFromTimeline(snapshot, hour, helpers.spotFromBeat);
-  const weather = text(snapshot.weather);
-  const feeling = text(snapshot.feeling);
+  const weather = text2(snapshot.weather);
+  const feeling = text2(snapshot.feeling);
   return helpers.photoPrompt({
     city,
     ...cityId ? { cityId } : {},
@@ -1388,13 +1644,13 @@ async function buildScenePrompt(snapshot, styleOrOptions, maybeOptions) {
     ...options.minimal === true ? { minimal: true } : {},
     ...options.cast ? { cast: options.cast } : {},
     onRoad,
-    ...onRoad ? { mode: text(leg?.mode) } : {}
+    ...onRoad ? { mode: text2(leg?.mode) } : {}
   }).trim();
 }
 function hourOf(clock) {
-  const m = /^(\d{1,2})[:：](\d{1,2})$/.exec(text(clock));
+  const m = /^(\d{1,2})[:：](\d{1,2})$/.exec(text2(clock));
   if (!m) {
-    const bare = Number(text(clock));
+    const bare = Number(text2(clock));
     return Number.isFinite(bare) && bare >= 0 && bare <= 23 ? Math.round(bare) : 10;
   }
   const hour = Number(m[1]);
@@ -1403,7 +1659,7 @@ function hourOf(clock) {
   return Math.min(23, Math.round(hour + minute / 60));
 }
 function number(value) {
-  const n = typeof value === "number" ? value : Number(text(value));
+  const n = typeof value === "number" ? value : Number(text2(value));
   return Number.isFinite(n) ? n : null;
 }
 function progressPastHalf(value) {
@@ -1417,9 +1673,9 @@ function spotFromTimeline(snapshot, hour, spotFromBeat) {
   for (const item of items) {
     const row = asRecord(item);
     if (!row) continue;
-    if (text(row.kind) !== "activity") continue;
+    if (text2(row.kind) !== "activity") continue;
     if (row.past !== true && hourOf(row.at) > hour) continue;
-    const candidate = spotFromBeat(text(row.what));
+    const candidate = spotFromBeat(text2(row.what));
     if (candidate) spot = candidate;
   }
   return spot;
@@ -1427,7 +1683,7 @@ function spotFromTimeline(snapshot, hour, spotFromBeat) {
 function asRecord(value) {
   return value && typeof value === "object" && !Array.isArray(value) ? value : null;
 }
-function text(value) {
+function text2(value) {
   return typeof value === "string" ? value.trim() : "";
 }
 
@@ -1474,6 +1730,7 @@ var RawBridge = class {
    */
   botName;
   opts;
+  photoContext = new AsyncLocalStorage();
   raw = null;
   world = null;
   cfg = null;
@@ -1598,17 +1855,98 @@ var RawBridge = class {
     return buildPrompt(this.promptVars(), this.promptPath ?? join9(this.rawDir, "ENV_PROMPT.md"));
   }
   tools() {
-    return this.w().tools();
+    const tools = this.w().tools();
+    if (text(this.cfg?.imageProtocol).toLowerCase() === "comfyui") return tools;
+    return tools.map((tool) => {
+      if (tool.name !== "journey_photo") return tool;
+      const properties = record(tool.parameters.properties);
+      return {
+        ...tool,
+        description: `${tool.description} For a requested solo portrait set cast="solo"; for a shot with no characters set cast="scene". Leave cast="auto" for a travel photo with the companion who is actually present. Write the full image prompt consistent with that cast; don't invent companions. Include the character's current mood or requested expression when known, and describe clothing suited to the actual weather rather than preserving the reference outfit.`,
+        parameters: {
+          ...tool.parameters,
+          properties: {
+            prompt: { type: "string", description: "Optional full image prompt, at most 300 characters. Match the real place, weather and local light." },
+            ...properties,
+            cast: { type: "string", enum: ["auto", "solo", "scene"], description: "auto (default): include the active travel companion when present; solo: only your character; scene: no characters." }
+          }
+        }
+      };
+    });
   }
   async callTool(name, args) {
-    const tool = this.tools().find((t) => t.name === name);
+    const tool = this.w().tools().find((t) => t.name === name);
     if (!tool) return { text: `\u6CA1\u6709\u8FD9\u4E2A\u5DE5\u5177\uFF1A${name}`, isError: true };
     try {
-      const value = await tool.handler?.(args);
-      return normalizeToolResult(value);
+      const input = record(args);
+      if (name !== "journey_photo" || input.__journeyLlmPhoto !== true) {
+        return normalizeToolResult(await tool.handler?.(args));
+      }
+      const { __journeyLlmPhoto: _origin, cast, prompt, ...upstreamArgs } = input;
+      const nativePrompt = "prompt" in record(tool.parameters.properties);
+      if (text(this.cfg?.imageProtocol).toLowerCase() === "comfyui") {
+        return normalizeToolResult(await tool.handler?.(nativePrompt && prompt !== void 0 ? { ...upstreamArgs, prompt } : upstreamArgs));
+      }
+      const authored = authoredPhotoText(prompt);
+      const context = await this.makePhotoContext({ ...upstreamArgs, cast }, authored, nativePrompt);
+      const forwarded = nativePrompt && authored ? { ...upstreamArgs, prompt: authored } : upstreamArgs;
+      return normalizeToolResult(await this.photoContext.run(context, () => tool.handler?.(forwarded)));
     } catch (e) {
       return { text: `\u5DE5\u5177 ${name} \u51FA\u9519\uFF1A${e instanceof Error ? e.message : String(e)}`, isError: true };
     }
+  }
+  async makePhotoContext(args, authored, nativePrompt) {
+    const cfg = this.cfg ?? {};
+    const cast = args.view === "sky" || args.subject === "sky" || args.cast === "scene" ? "scene" : args.cast === "solo" ? "solo" : "auto";
+    const world = this.w();
+    const [state, snapshot] = await Promise.all([
+      cast === "auto" ? readCompanionState(join9(this.dataDir, "state.json")) : null,
+      this.snapshot().catch(() => null)
+    ]);
+    const current = record(world.photoSceneNow?.());
+    const city = record(current.city);
+    const cityId = current.ok === true ? text(city.id) : snapshot?.mode === "traveling" ? "" : text(snapshot?.place.id);
+    const refs = (Array.isArray(cfg.partnerReference) ? cfg.partnerReference : []).map(text).filter(Boolean).map((ref) => this.resolveReference(ref));
+    const companion = cast === "auto" ? companionFromState(state, cityId, refs) : void 0;
+    const chinese = !authored ? cfg.imageLang === "zh" : /[\u4e00-\u9fff]/.test(authored);
+    const date = (text(current.dateKey) || snapshot?.dateKey || "").split("-");
+    const cityName = text(city.name) || text(snapshot?.place.name);
+    const weather = text(snapshot?.weather);
+    const spot = text(current.spot);
+    const hour = typeof current.hour === "number" ? current.hour : NaN;
+    const sun = cityName && Number.isFinite(hour) ? (await loadPhotoHelpers(this.rawDir).catch(() => null))?.sceneSun?.({
+      city: cityName,
+      cityId,
+      spot,
+      hour,
+      month: Number(date[1]) || 1,
+      day: Number(date[2]) || 1,
+      weather
+    }) : void 0;
+    const light = sun && !sun.whiteNight && ["noon", "day", "slant"].includes(sun.phase) ? chinese ? "\u767D\u663C\u81EA\u7136\u5929\u5149\uFF0C\u8DEF\u706F\u672A\u4EAE" : "natural daytime light, streetlights off" : "";
+    const noText = chinese ? "\u6CA1\u6709\u53EF\u8BFB\u6587\u5B57\uFF0C\u6CA1\u6709\u6C34\u5370" : "no readable text or watermarks";
+    const joinPrompt = (parts) => parts.filter(Boolean).join(chinese ? "\u3002" : ". ");
+    const style = text(cfg.imageStyle);
+    const form = text(args.describe).slice(0, 120);
+    const angle = text(args.focus).slice(0, 40);
+    const buildFallback = async () => joinPrompt([
+      args.view === "sky" || args.subject === "sky" ? chinese ? "\u62AC\u5934\u62CD\u6444\u6B64\u523B\u7684\u771F\u5B9E\u5929\u7A7A" : "An upward view of the actual sky right now" : chinese ? "\u4E00\u5F20\u65C5\u884C\u63D2\u753B" : "A travel illustration",
+      style.toLowerCase() === "none" ? "" : style,
+      [cityName, spot, text(snapshot?.clock), weather].filter(Boolean).join(chinese ? "\uFF0C" : ", "),
+      form,
+      angle,
+      light,
+      noText
+    ]);
+    return {
+      cast,
+      collage: cfg.partnerReferenceCollage !== false,
+      roleDescription: text(cfg.imageCast) || text(cfg.selfieSubject) || this.botName,
+      ...authored ? { authoredPrompt: authored } : {},
+      ...authored && !nativePrompt ? { legacyAuthoredPrompt: joinPrompt([authored, light, noText]) } : {},
+      buildFallback,
+      ...companion ? { companion } : {}
+    };
   }
   async depart() {
     try {
@@ -1876,15 +2214,19 @@ var RawBridge = class {
     const sceneMayUseGrok = sceneModels.some(
       (model) => resolveImageShape({ ...sceneShapeInput, model }).shape === "grok"
     );
-    if (!selfie && !scene && models.length === 0 && !compatActive && !sceneMayUseGrok) return;
+    const llmPhotoEnabled = text(cfg.imageProtocol).toLowerCase() !== "comfyui";
+    if (!llmPhotoEnabled && !selfie && !scene && models.length === 0 && !compatActive && !sceneMayUseGrok) return;
     const proxy = installPhotoProxy({
+      ...llmPhotoEnabled ? { photoContext: () => this.photoContext.getStore() } : {},
       models,
       selfie,
       scene,
       compat,
       shape: sceneShapeInput,
       quality: stringOf2(cfg.imageQuality).trim(),
-      clock: () => this.localClock()
+      clock: () => this.localClock(),
+      portraitFacts: () => this.portraitFacts(),
+      hasTextCast: () => Boolean(text(this.cfg?.imageCast))
     }, this.log);
     this.uninstallSelfie = proxy.uninstall;
     this.proxyFetch = proxy.fetch;
@@ -1944,6 +2286,20 @@ var RawBridge = class {
    * 另一个时区，本机中午对她那边可能是深夜。取不到时返回空串，
    * 由 `describeTime()` 退回本机时间，只影响描述词，不影响生图。
    */
+  async portraitFacts(snapshot) {
+    const snap = snapshot ?? await this.snapshot();
+    const world = this.w();
+    const capture = record(world.photoSceneNow?.());
+    const city = record(capture.city);
+    const cityId = text(city.id) || text(snap.place.id);
+    const place = text(city.name) || text(snap.place.name);
+    const sameCity = cityId === text(snap.place.id);
+    const clock = sameCity ? text(snap.clock) : "";
+    const weather = sameCity ? text(snap.weather) : "";
+    const date = (text(capture.dateKey) || snap.dateKey).split("-");
+    const sun = typeof capture.hour === "number" ? (await loadPhotoHelpers(this.rawDir).catch(() => null))?.sceneSun?.({ city: place, cityId, hour: capture.hour, month: Number(date[1]) || 1, day: Number(date[2]) || 1, weather }) : void 0;
+    return { place, clock, weather, daylit: sun?.daylit, mood: text(snap.mood).slice(0, 100) };
+  }
   async localClock() {
     try {
       const snap = await this.snapshot();
@@ -1986,7 +2342,7 @@ var RawBridge = class {
     try {
       const clock = await this.localClock();
       const selfie = this.selfieOptions();
-      const image = selfie ? await generateSelfieBytes(prompt, selfie, this.proxyFetch, this.log, clock ?? void 0) : await generateSceneImageBytes(prompt, {
+      const image = selfie ? await generateSelfieBytes(prompt, selfie, this.proxyFetch, this.log, clock ?? void 0, await this.portraitFacts().catch(() => void 0)) : await generateSceneImageBytes(prompt, {
         api,
         key: stringOf2(cfg.selfieKey) || stringOf2(cfg.imageKey),
         model: this.imageModels(),
@@ -2258,7 +2614,7 @@ async function handle(req, res, opts) {
     return;
   }
   if (method === "GET" && path === "/api/now") {
-    text2(res, 200, opts.bridge.now());
+    text3(res, 200, opts.bridge.now());
     return;
   }
   if (method === "GET" && path === "/api/events") {
@@ -2281,10 +2637,10 @@ async function handle(req, res, opts) {
   if (method === "GET" && path === "/api/prompt") {
     const prompt = opts.bridge.prompt();
     if (prompt.missing.length) {
-      text2(res, 500, `\u63D0\u793A\u8BCD\u7F3A\u5C11\u53D8\u91CF\uFF1A${prompt.missing.join("\u3001")}`);
+      text3(res, 500, `\u63D0\u793A\u8BCD\u7F3A\u5C11\u53D8\u91CF\uFF1A${prompt.missing.join("\u3001")}`);
       return;
     }
-    text2(res, 200, prompt.text, "text/markdown; charset=utf-8");
+    text3(res, 200, prompt.text, "text/markdown; charset=utf-8");
     return;
   }
   if (method === "POST" && path.startsWith("/api/tools/")) {
@@ -2368,7 +2724,7 @@ function json(res, status, value) {
   res.writeHead(status, { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" });
   res.end(JSON.stringify(value));
 }
-function text2(res, status, body, type = "text/plain; charset=utf-8") {
+function text3(res, status, body, type = "text/plain; charset=utf-8") {
   res.writeHead(status, { "content-type": type, "cache-control": "no-store" });
   res.end(body);
 }

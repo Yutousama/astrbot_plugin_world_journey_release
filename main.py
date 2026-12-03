@@ -601,6 +601,9 @@ class WorldJourneyPlugin(Star):
             plugin._note_umo(event)
             try:
                 await plugin._ensure_ready()
+                if name == "journey_photo":
+                    # 只标记模型工具入口，不改变命令、面板或主动配图的行为。
+                    kwargs["__journeyLlmPhoto"] = True
                 result = await plugin.bridge.call_tool(name, kwargs)
             except Exception as exc:
                 return f"旅行工具暂时不可用：{exc}"

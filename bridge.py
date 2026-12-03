@@ -19,6 +19,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -99,6 +100,8 @@ class SidecarBridge:
             env = dict(os.environ)
             env["JOURNEY_SIDECAR_TOKEN"] = self.token
             env["JOURNEY_RAW_DIR"] = str(RAW_DIR)
+            env["JOURNEY_COLLAGE_PYTHON"] = sys.executable
+            env["JOURNEY_COLLAGE_SCRIPT"] = str(PLUGIN_DIR / "collage.py")
             args = [
                 await self._node_path(),
                 "--no-warnings",
