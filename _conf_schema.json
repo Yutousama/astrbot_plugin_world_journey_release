@@ -148,11 +148,18 @@
     "default": [],
     "hint": "按顺序填多个模型 ID：第一个报错就自动换下一个，全都失败才放弃。留空按 gpt-image-1 试。仅云端协议生效。"
   },
-  "image_style": {
-    "description": "【生图】画面风格",
+  "image_style": {"type": "string", "default": "", "invisible": true},
+  "image_background_style": {
+    "description": "【生图】背景画风",
     "type": "string",
-    "default": "",
-    "hint": "对所有出图生效：相册照片、/journey_photo、主动汇报配图。留空真实旅行照片；none = 不指定风格。想固定二次元就填「动漫画风」。"
+    "default": "真实摄影",
+    "hint": "只控制环境、建筑、天空等背景。留空恢复默认；none = 不指定。"
+  },
+  "image_character_style": {
+    "description": "【生图】人物画风",
+    "type": "string",
+    "default": "动漫画风",
+    "hint": "只控制出镜人物（单人和合照），不会套到背景或空镜。留空恢复默认；none = 不指定。适用于云端拍照和汇报配图。"
   },
   "image_minimal": {
     "description": "【生图】极简提示词",
@@ -225,24 +232,10 @@
     "default": "",
     "hint": "留空自动找（看哪个 CLIPTextEncode 被采样器的 negative 指着）。自动找不准时把节点编号填这儿。"
   },
-  "image_prompt_template": {
-    "description": "【模板】统一提示词模板（出镜）",
-    "type": "text",
-    "default": "一张自拍照片：{subject}在画面里，手机前置镜头近距离自拍，脸和上半身清晰，眼睛看着镜头，表情自然。\n画风：{style}\n时间：{time}（{clock}）。\n背景：{scene}\n参考图是{subject}的长相参考：保持五官、脸型、发型、肤色、年龄和气质一致；不要换脸，不要变成陌生人，不要照搬参考图的背景和衣服；按上面的画风绘制，不要自行改成真人照片。\n画面里只有{subject}一个人，没有文字、水印、边框。",
-    "hint": "出镜出图（相册、/journey_photo、主动汇报配图）都用这一份，旧的「自拍提示词模板」已合并进来。这里显示的就是内置默认：**原样留着或清空＝按接口形状用内置默认**；改一个字就以此为准。唯一例外：模型名含 grok/imagine 时（Grok 只认编辑型写法），留空会用另一份「先说要改什么、再锁定身份」的默认模板，不看这一份 —— 想让 Grok 也照这里的写，就把内容改成你要的。可用 {scene}、{subject}、{style}、{time}、{clock}，含义见 README「提示词模板」。别写死「真实照片质感」——那会盖掉「画面风格」。"
-  },
-  "image_prompt_scene_template": {
-    "description": "【模板】空镜提示词模板",
-    "type": "text",
-    "default": "画风：{style}\n{scene}\n时间：{time}（{clock}）。\n画面里没有人物，没有文字，没有水印，没有边框。",
-    "hint": "自拍关着时的出镜图（含汇报配图）用它，这里显示的就是内置默认（留空也用它）。最后一句「画面里没有人物」别删，否则风景照里会被塞进陌生人。"
-  },
-  "image_prompt_for_scene": {
-    "description": "【模板】空镜也套用模板",
-    "type": "bool",
-    "default": true,
-    "hint": "关掉就回到旧行为：空镜只用上游原话（写实旅行照片 / 画面风格前缀），模板不参与。"
-  },
+  "image_prompt_template": {"type": "text", "default": "", "invisible": true},
+  "image_prompt_scene_template": {"type": "text", "default": "", "invisible": true},
+  "image_prompt_for_scene": {"type": "bool", "default": true, "invisible": true},
+  "selfie_prompt": {"type": "text", "default": "", "invisible": true},
   "selfie_enabled": {
     "description": "【自拍】生图必须含自拍",
     "type": "bool",

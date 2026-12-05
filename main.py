@@ -39,11 +39,9 @@ except Exception:  # pragma: no cover - 老版本兜底
 from .access import access_allowed
 from .bridge import BridgeError, RAW_DIR, SidecarBridge, UPDATER
 from .config_map import write_engine_config
-from .defaults import (
-    DEFAULT_IMAGE_PROMPT, DEFAULT_SCENE_PROMPT, is_builtin_prompt,
-)
 from .diary_view import clock_minutes, parse_write_time, plain_text, read_diary_entries
 from .event_pump import EventPump
+from .maintenance import maintain_plugin_storage, seconds_until_maintenance
 from .profile_scope import (
     AccessDecision, ProfileScope, decide_access, event_plugin_allowed,
     is_auto_profile, owner_ready, profile_umo, target_allowed,
@@ -116,8 +114,6 @@ class WorldJourneyPlugin(Star):
         self.data_dir.mkdir(parents=True, exist_ok=True)
         self.engine_dir = self.data_dir / "engine"
         self.engine_dir.mkdir(parents=True, exist_ok=True)
-        # 配置迁移放在数据目录之后：丢掉的旧模板要能备份到 data_dir（见 _backup_legacy_prompt）。
-        self._normalize_image_prompt()
         self._normalize_image_model()
         self._normalize_image_shape()
         self._normalize_image_compat()
@@ -137,6 +133,7 @@ class WorldJourneyPlugin(Star):
         self._ready_lock = asyncio.Lock()
         self._photo_task: asyncio.Task[None] | None = None
         self._diary_task: asyncio.Task[None] | None = None
+        self._storage_task: asyncio.Task[None] | None = None
         self._diary_lock = asyncio.Lock()
         self._diary_notify_lock = asyncio.Lock()
         self._diary_next_attempt = 0.0
@@ -144,104 +141,6 @@ class WorldJourneyPlugin(Star):
         self._report_target = ""
         # 上游源码被装回旧版时的提示（/journey_debug 里也显示）。
         self._upstream_hint = ""
-
-    def _normalize_image_prompt(self) -> None:
-        """两个出镜模板字段合并成一个「统一提示词模板」，并把默认提示词**填进配置**。
-
-        合并前有两个字段：`image_prompt_template`（面板默认值就是那段通用模板）和
-        旧的 `selfie_prompt`。前者会被默认值和历次迁移**写进**用户配置，于是字段几乎永远
-        非空 —— 谁真的写过自己的模板从此分不清。判据 `is_builtin_prompt` 解决这件事
-        （空串、或正好等于我们自己写的某份内置默认，都算「用户没写过」），所以面板上
-        现在可以放心地把默认文本直接摆出来：看到的就是要发出去的那段，想改就改。
-
-        迁移规则：
-
-        - 两处都没写过自己的内容（空 / 等于任一内置默认）→ **把通用内置默认填进统一模板**；
-          唯一的例外是模型名含 grok/imagine 时，运行期会改用「编辑型」那份默认模板
-          （`isBuiltInTemplate` 认得出这段是我们填的，不是用户内容）；
-        - 只有旧 `selfie_prompt` 写过 → **把用户填的那份搬进统一模板**（他填的就是统一模板）；
-        - 统一模板写过 → 保留它。两处都写过且不等于同一份时只能取一个：
-          以当前生效的统一模板为准，旧那份清空并**全文备份**到 `template_backup/`，
-          日志给路径 —— 不静默丢用户内容。
-
-        空镜模板同理：没写过就填内置默认（末尾那句「画面里没有人物」是纪律，别删）。
-        """
-        changed = False
-        fresh = str(self.cfg.get("image_prompt_template") or "").strip()
-        legacy = str(self.cfg.get("selfie_prompt") or "").strip()
-        fresh_ours = is_builtin_prompt(fresh)
-        legacy_ours = is_builtin_prompt(legacy)
-        if fresh_ours and legacy_ours:
-            target = DEFAULT_IMAGE_PROMPT
-        elif fresh_ours:
-            target = legacy
-            logger.info("[world-journey] 「自拍提示词模板（旧字段）」已合并进「统一提示词模板」，"
-                        "你填的内容原样搬过去了。")
-        else:
-            target = fresh
-            if not legacy_ours and legacy != fresh:
-                path = self._backup_legacy_prompt(legacy)
-                logger.warning(
-                    "[world-journey] 统一模板和旧的 selfie_prompt 都被改过，两处只能留一个："
-                    "保留了当前生效的统一模板，旧那份已从配置清空。"
-                    "%s旧内容开头：%s…",
-                    f"全文已备份到 {path}；" if path else "",
-                    legacy[:40],
-                )
-        if self.cfg.get("image_prompt_template") != target:
-            self.cfg["image_prompt_template"] = target
-            changed = True
-        if legacy:
-            self.cfg["selfie_prompt"] = ""
-            changed = True
-        scene = str(self.cfg.get("image_prompt_scene_template") or "")
-        if is_builtin_prompt(scene) and self.cfg.get("image_prompt_scene_template") != DEFAULT_SCENE_PROMPT:
-            self.cfg["image_prompt_scene_template"] = DEFAULT_SCENE_PROMPT
-            changed = True
-        if changed:
-            with contextlib.suppress(Exception):
-                self._config_obj.save_config()
-
-    def _backup_legacy_prompt(self, legacy: str) -> str:
-        """把「两处都填过、只能留一个」时被丢掉的那份旧模板备份到数据目录。
-
-        为什么不只留日志：日志只容得下开头四十来字，而那是用户手写的整段提示词 ——
-        合并选项是壳层做的事，不该顺手删掉用户的内容。备份写不进磁盘也不影响迁移
-        （写失败就只留日志，不能让备份失败卡住插件启动）。
-        """
-        data_dir = getattr(self, "data_dir", None)
-        if data_dir is None or not str(legacy).strip():
-            return ""
-        try:
-            folder = Path(data_dir) / "template_backup"
-            folder.mkdir(parents=True, exist_ok=True)
-            stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
-            path = folder / f"selfie_prompt-{stamp}.txt"
-            path.write_text(
-                "从配置项 selfie_prompt 备份出来的原文（它已被合并进「统一提示词模板」并清空）。\n"
-                "想继续用这份，把下面这段整段粘进 image_prompt_template 即可。\n"
-                + "-" * 40
-                + "\n"
-                + str(legacy),
-                encoding="utf-8",
-            )
-            return str(path)
-        except Exception as exc:
-            logger.warning("[world-journey] 旧模板备份没写成功（不影响迁移）：%s", exc)
-            return ""
-
-    def _template_source(self) -> str:
-        """当前出镜模板实际取自哪一处 —— 给 /journey_debug 用，画风不对时先看到这行。"""
-        fresh = str(self.cfg.get("image_prompt_template") or "").strip()
-        if fresh and not is_builtin_prompt(fresh):
-            return "统一提示词模板（用户填写）"
-        legacy = str(self.cfg.get("selfie_prompt") or "").strip()
-        if legacy and not is_builtin_prompt(legacy):
-            return "旧 selfie_prompt（兼容读取，待合并）"
-        shape = str(self.cfg.get("image_shape") or "").strip().lower()
-        if shape == "grok":
-            return "内置默认（Grok 编辑型）"
-        return "内置默认（通用）"
 
     def _normalize_image_model(self) -> None:
         """老版本把「生图模型名」存成单个字符串；列表控件要数组，迁移一次并写回。
@@ -380,6 +279,11 @@ class WorldJourneyPlugin(Star):
             logger.info("[world-journey] 就绪（配置文件 %s）。", self._owner_display() or owner or "?")
 
     async def terminate(self) -> None:
+        if self._storage_task is not None:
+            self._storage_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await self._storage_task
+            self._storage_task = None
         await self._stop_diary_task()
         await self._cancel_photo_task()
         if self.pump is not None:
@@ -554,6 +458,18 @@ class WorldJourneyPlugin(Star):
                 self._start_pump()
             if self._diary_task is None:
                 self._start_diary_task()
+            if self._storage_task is None or self._storage_task.done():
+                self._storage_task = asyncio.create_task(self._maintain_storage(), name="world-journey-storage")
+
+    async def _maintain_storage(self) -> None:
+        while True:
+            try:
+                if self._enabled and self._owner_ready():
+                    # 与配置原子写入和 stderr 追加在同一事件循环串行，避免误删刚启用的缓存。
+                    maintain_plugin_storage(self.data_dir)
+            except Exception:
+                logger.warning("[world-journey] 缓存和诊断日志维护失败，将在下次定时继续。")
+            await asyncio.sleep(seconds_until_maintenance())
 
     # ---------------- 工具 ----------------
     async def _register_tools(self) -> None:
@@ -1951,14 +1867,13 @@ class WorldJourneyPlugin(Star):
             f"最后 seq：{self.state.get('last_seq', 0)}",
             f"最后会话：{self.state.get('last_umo') or '（无）'}",
             f"主动消息：{'开' if self.cfg.get('proactive_enabled') else '关'}",
-            f"生图画风：{self.cfg.get('image_style') or '（留空=真实旅行照片）'}",
+            f"生图画风：背景={self.cfg.get('image_background_style') or '真实摄影'}；人物={self.cfg.get('image_character_style') or '动漫画风'}",
             f"生图形状：{self.cfg.get('image_shape') or 'auto（固定，面板已去掉这一项）'}"
             "（按模型名认：含 grok/imagine→grok、gpt-image/dall-e→openai；"
             "降级链里每个模型各认一次，实际用了哪个见下面 sidecar 输出那行；"
             "要钉死某种方言用 extra_config 的 imageShape）",
             f"字段兼容：{self.cfg.get('image_compat') or 'none'}",
-            f"提示词模板：{self._template_source()}",
-            f"空镜套模板：{'开' if self.cfg.get('image_prompt_for_scene', True) else '关'}",
+            "拍照提示词：以上游为准，旧模板已停用",
             f"汇报配图：{self.cfg.get('report_image_mode') or 'off'}",
         ]
         with contextlib.suppress(Exception):

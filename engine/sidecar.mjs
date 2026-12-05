@@ -1,11 +1,11 @@
 // adapter/cli.ts
 import { parseArgs } from "node:util";
 import { resolve, join as join11 } from "node:path";
-import { writeFileSync as writeFileSync4 } from "node:fs";
+import { writeFileSync as writeFileSync5 } from "node:fs";
 
 // adapter/bridge.ts
 import { AsyncLocalStorage } from "node:async_hooks";
-import { existsSync as existsSync8, readFileSync as readFileSync6 } from "node:fs";
+import { existsSync as existsSync8, readFileSync as readFileSync7 } from "node:fs";
 import { dirname as dirname5, isAbsolute, join as join9 } from "node:path";
 
 // adapter/raw.ts
@@ -263,9 +263,261 @@ var EventLog = class {
   }
 };
 
-// adapter/host.ts
-import { appendFileSync as appendFileSync2, mkdirSync as mkdirSync2 } from "node:fs";
+// adapter/sidecar-log.ts
+import { randomUUID as randomUUID2 } from "node:crypto";
+import {
+  appendFileSync as appendFileSync2,
+  closeSync,
+  constants,
+  fstatSync,
+  lstatSync,
+  mkdirSync as mkdirSync2,
+  openSync,
+  readFileSync as readFileSync4,
+  readdirSync,
+  renameSync,
+  unlinkSync,
+  writeFileSync as writeFileSync2
+} from "node:fs";
 import { join as join5 } from "node:path";
+var RETENTION_MS = 72 * 60 * 60 * 1e3;
+var ROTATION_HOUR = 4;
+var ACTIVE = "sidecar.log";
+var ARCHIVE = /^sidecar\.(\d{4}-\d{2}-\d{2})\.log(?![\s\S])/;
+var TEMP = /^(sidecar(?:\.\d{4}-\d{2}-\d{2})?\.log)\.[\da-f]{8}-[\da-f]{4}-4[\da-f]{3}-[89ab][\da-f]{3}-[\da-f]{12}\.tmp(?![\s\S])/;
+var HEADER = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z(?= \[(?:INFO|WARN|ERROR|DEBUG)\] )/;
+var NOFOLLOW = constants.O_NOFOLLOW ?? 0;
+function dayKey(ms) {
+  const date = new Date(ms);
+  if (date.getHours() < ROTATION_HOUR) date.setDate(date.getDate() - 1);
+  return `${String(date.getFullYear()).padStart(4, "0")}-${String(date.getMonth() + 1).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")}`;
+}
+function delayUntilNextRotation(ms) {
+  const next = new Date(ms);
+  next.setHours(ROTATION_HOUR, 0, 0, 0);
+  if (next.getTime() <= ms) {
+    next.setDate(next.getDate() + 1);
+    next.setHours(ROTATION_HOUR, 0, 0, 0);
+  }
+  return next.getTime() - ms;
+}
+function statIfPresent(path) {
+  try {
+    return lstatSync(path);
+  } catch (error) {
+    if (error.code !== "ENOENT") throw error;
+    return void 0;
+  }
+}
+function isOwnFile(stat) {
+  return stat.isFile() && stat.nlink === 1;
+}
+function sameFile(a, b) {
+  return a.dev === b.dev && a.ino === b.ino;
+}
+function sameSnapshot(a, b) {
+  return sameFile(a, b) && a.size === b.size && a.mtimeMs === b.mtimeMs && a.ctimeMs === b.ctimeMs;
+}
+function readLog(path) {
+  const before = statIfPresent(path);
+  if (!before) return void 0;
+  if (!isOwnFile(before)) throw new Error("\u4E0D\u662F\u72EC\u7ACB\u7684\u666E\u901A\u65E5\u5FD7\u6587\u4EF6");
+  const fd = openSync(path, constants.O_RDONLY | NOFOLLOW | (constants.O_NONBLOCK ?? 0));
+  try {
+    const stat = fstatSync(fd);
+    if (!isOwnFile(stat) || !sameSnapshot(before, stat)) throw new Error("\u65E5\u5FD7\u8BFB\u53D6\u524D\u5DF2\u53D8\u5316");
+    return { bytes: readFileSync4(fd), stat };
+  } finally {
+    closeSync(fd);
+  }
+}
+function checkSnapshot(path, before) {
+  const current = statIfPresent(path);
+  if (before ? !current || !isOwnFile(current) || !sameSnapshot(before, current) : current) {
+    throw new Error("\u65E5\u5FD7\u5728\u7EF4\u62A4\u671F\u95F4\u5DF2\u53D8\u5316");
+  }
+}
+function replaceLog(path, segments, before) {
+  if (segments.length === 0) {
+    if (before) {
+      checkSnapshot(path, before);
+      unlinkSync(path);
+    }
+    return;
+  }
+  const temp = `${path}.${randomUUID2()}.tmp`;
+  let created = false;
+  try {
+    const fd = openSync(temp, "wx", before ? before.mode & 511 : 384);
+    created = true;
+    try {
+      for (const segment of segments) writeFileSync2(fd, segment);
+    } finally {
+      closeSync(fd);
+    }
+    checkSnapshot(path, before);
+    renameSync(temp, path);
+    created = false;
+  } finally {
+    if (created) unlinkSync(temp);
+  }
+}
+function* entries(log, now) {
+  let start = 0;
+  let time = Math.min(log.stat.mtimeMs, now);
+  let known = false;
+  for (let offset = 0; offset < log.bytes.length; ) {
+    const end = log.bytes.indexOf(10, offset);
+    const header = log.bytes.toString("latin1", offset, Math.min(offset + 33, end === -1 ? log.bytes.length : end));
+    const stampText = HEADER.exec(header)?.[0];
+    if (stampText) {
+      const stamp = Date.parse(stampText);
+      if (Number.isFinite(stamp) && new Date(stamp).toISOString() === stampText) {
+        if (offset > start) yield entry(offset);
+        start = offset;
+        time = stamp;
+        known = true;
+      }
+    }
+    if (end === -1) break;
+    offset = end + 1;
+  }
+  if (start < log.bytes.length) yield entry(log.bytes.length);
+  function entry(end) {
+    const bytes = log.bytes.subarray(start, end);
+    if (known) return { time, bytes, offset: start };
+    return {
+      time,
+      offset: start,
+      legacy: true,
+      bytes: Buffer.concat([Buffer.from(`${new Date(time).toISOString()} [INFO] \u65E7\u4E3B\u65E5\u5FD7\uFF08\u539F\u6761\u76EE\u65E0\u65F6\u95F4\u6233\uFF09
+`), bytes])
+    };
+  }
+}
+function validArchive(name) {
+  const day = ARCHIVE.exec(name)?.[1];
+  if (!day) return false;
+  const ms = Date.parse(`${day}T00:00:00.000Z`);
+  return Number.isFinite(ms) && new Date(ms).toISOString().slice(0, 10) === day;
+}
+function endedLine(segments) {
+  const last = segments.at(-1);
+  return last && last.length > 0 && last[last.length - 1] !== 10 ? [...segments, Buffer.from("\n")] : [...segments];
+}
+function logDir(dataDir, create) {
+  const dir = join5(dataDir, "logs");
+  if (create) mkdirSync2(dir, { recursive: true });
+  return statIfPresent(dir)?.isDirectory() ? dir : void 0;
+}
+function maintainSidecarLog(dataDir, now = Date.now()) {
+  try {
+    const dir = logDir(dataDir, false);
+    if (!dir) return;
+    const cutoff = now - RETENTION_MS;
+    const today = dayKey(now);
+    const active = join5(dir, ACTIVE);
+    for (const name of readdirSync(dir)) {
+      const path = join5(dir, name);
+      try {
+        const tempBase = TEMP.exec(name)?.[1];
+        if (tempBase && (tempBase === ACTIVE || validArchive(tempBase))) {
+          const stat = statIfPresent(path);
+          if (stat && isOwnFile(stat) && stat.mtimeMs < cutoff) {
+            checkSnapshot(path, stat);
+            unlinkSync(path);
+          }
+          continue;
+        }
+        if (!validArchive(name)) continue;
+        const log2 = readLog(path);
+        if (!log2) continue;
+        const kept = [...entries(log2, now)].filter((entry) => entry.time >= cutoff);
+        if (kept.some((entry) => entry.legacy) || kept.reduce((size, entry) => size + entry.bytes.length, 0) !== log2.bytes.length) {
+          replaceLog(path, kept.map((entry) => entry.bytes), log2.stat);
+        }
+      } catch {
+      }
+    }
+    const log = readLog(active);
+    if (!log || !log.bytes.length) return;
+    const retained = [];
+    const archived = /* @__PURE__ */ new Map();
+    for (const entry of entries(log, now)) {
+      if (entry.time < cutoff) continue;
+      const day = dayKey(entry.time);
+      if (day >= today) {
+        retained.push(entry);
+      } else {
+        const group = archived.get(day);
+        if (group) group.push(entry);
+        else archived.set(day, [entry]);
+      }
+    }
+    for (const [day, records] of archived) {
+      const path = join5(dir, `sidecar.${day}.log`);
+      try {
+        checkSnapshot(active, log.stat);
+        const old = readLog(path);
+        replaceLog(path, [
+          ...endedLine(old?.bytes.length ? [old.bytes] : []),
+          ...records.map((entry) => entry.bytes)
+        ], old?.stat);
+      } catch {
+        retained.push(...records);
+      }
+    }
+    if (retained.some((entry) => entry.legacy) || retained.reduce((size, entry) => size + entry.bytes.length, 0) !== log.bytes.length || archived.size || log.bytes.at(-1) !== 10) {
+      retained.sort((a, b) => a.offset - b.offset);
+      replaceLog(active, endedLine(retained.map((entry) => entry.bytes)), log.stat);
+    }
+  } catch {
+  }
+}
+function startSidecarLogMaintenance(dataDir) {
+  maintainSidecarLog(dataDir);
+  let timer;
+  const schedule = () => {
+    timer = setTimeout(() => {
+      maintainSidecarLog(dataDir);
+      schedule();
+    }, delayUntilNextRotation(Date.now()));
+    timer.unref();
+  };
+  schedule();
+  return () => clearTimeout(timer);
+}
+function createSidecarLogWriter(dataDir) {
+  let lastDay;
+  return (line, now) => {
+    try {
+      const day = dayKey(now);
+      if (day !== lastDay) {
+        maintainSidecarLog(dataDir, now);
+        lastDay = day;
+      }
+      const dir = logDir(dataDir, true);
+      if (!dir) return;
+      const path = join5(dir, ACTIVE);
+      const before = statIfPresent(path);
+      if (before && !isOwnFile(before)) return;
+      const fd = openSync(path, constants.O_WRONLY | constants.O_CREAT | constants.O_APPEND | NOFOLLOW | (constants.O_NONBLOCK ?? 0), 384);
+      try {
+        const opened = fstatSync(fd);
+        const current = lstatSync(path);
+        if (isOwnFile(opened) && isOwnFile(current) && sameFile(opened, current) && (!before || sameFile(opened, before))) {
+          appendFileSync2(fd, `${line}
+`, "utf8");
+        }
+      } finally {
+        closeSync(fd);
+      }
+    } catch {
+    }
+  };
+}
+
+// adapter/host.ts
 var SILENT_LOGGER = {
   info: () => {
   },
@@ -279,24 +531,16 @@ var SILENT_LOGGER = {
 function createLogger(dataDir, opts = {}) {
   const echo = opts.echo ?? true;
   const verbose = opts.verbose ?? false;
-  const file = join5(dataDir, "logs", "sidecar.log");
-  let ready = false;
+  const append = createSidecarLogWriter(dataDir);
   const write = (level, msg) => {
-    const line = `${(/* @__PURE__ */ new Date()).toISOString()} [${level}] ${msg}`;
+    const now = Date.now();
+    const line = `${new Date(now).toISOString()} [${level}] ${msg}`;
     if (echo) {
       if (level === "ERROR") console.error(line);
       else if (level === "WARN") console.warn(line);
       else console.log(line);
     }
-    try {
-      if (!ready) {
-        mkdirSync2(join5(dataDir, "logs"), { recursive: true });
-        ready = true;
-      }
-      appendFileSync2(file, `${line}
-`, "utf8");
-    } catch {
-    }
+    append(line, now);
   };
   return {
     info: (msg) => write("INFO", msg),
@@ -357,7 +601,7 @@ function withHostFallback(host) {
 
 // adapter/media.ts
 import { createHash } from "node:crypto";
-import { existsSync as existsSync5, mkdirSync as mkdirSync3, readFileSync as readFileSync4, writeFileSync as writeFileSync2 } from "node:fs";
+import { existsSync as existsSync5, mkdirSync as mkdirSync3, readFileSync as readFileSync5, writeFileSync as writeFileSync3 } from "node:fs";
 import { basename, extname, join as join6 } from "node:path";
 var MIME_EXT = {
   "image/png": ".png",
@@ -386,7 +630,7 @@ var LocalMediaStore = class {
     const ext = MIME_EXT[input.mime.toLowerCase()] ?? safeExt(input.name) ?? ".png";
     const file = `${hash}${ext}`;
     const path = join6(this.dir, file);
-    if (!existsSync5(path)) writeFileSync2(path, input.bytes);
+    if (!existsSync5(path)) writeFileSync3(path, input.bytes);
     return { handle: file, file };
   }
   /** 外部文件名 → 安全路径；只接受 basename，拒绝目录穿越。 */
@@ -406,7 +650,7 @@ var LocalMediaStore = class {
     const path = this.pathOf(file);
     if (!path) return null;
     try {
-      return readFileSync4(path);
+      return readFileSync5(path);
     } catch {
       return null;
     }
@@ -421,7 +665,7 @@ function safeExt(name) {
 }
 
 // adapter/prompt.ts
-import { existsSync as existsSync6, readFileSync as readFileSync5 } from "node:fs";
+import { existsSync as existsSync6, readFileSync as readFileSync6 } from "node:fs";
 import { fileURLToPath as fileURLToPath3 } from "node:url";
 import { dirname as dirname4, join as join7 } from "node:path";
 var ACTION_HEADING = "### \u8EAB\u4F53\u600E\u4E48\u52A8";
@@ -453,7 +697,7 @@ function findPromptFile(explicit) {
 }
 function readPromptFile(explicit) {
   const path = findPromptFile(explicit);
-  const text4 = readFileSync5(path, "utf8");
+  const text4 = readFileSync6(path, "utf8");
   return { text: text4, path, hadActionSection: text4.includes(ACTION_HEADING) };
 }
 function stripActionSection(template) {
@@ -653,8 +897,29 @@ function shapeIsAuto(value) {
 function supportsDualReference(shape, model) {
   return shape === "grok" || shape === "openai" && !/^dall-?e/i.test(model) || shape === "wan" && QWEN_IMAGE_MODEL.test(model);
 }
+function applyRegionalStyles(prompt, styles, hasPerson) {
+  if (!styles) return prompt;
+  const background = normalizeStyle(styles.background);
+  const character = hasPerson ? normalizeStyle(styles.character) : "";
+  if (!background && !character) return prompt;
+  const photographic = /^(?:真实摄影|真实照片|实拍|photorealistic)$/i.test(background);
+  const rules = [
+    background && `\u80CC\u666F\u753B\u98CE\uFF1A${background}\u3002\u53EA\u7528\u4E8E\u5EFA\u7B51\u3001\u5929\u7A7A\u3001\u5730\u9762\u7B49\u73AF\u5883\u3002${photographic ? "\u80CC\u666F\u5448\u73B0\u5B9E\u62CD\u7167\u7247\u7684\u6750\u8D28\u3001\u5149\u5F71\u548C\u7EC6\u8282\uFF0C\u4E0D\u4F7F\u7528\u52A8\u6F2B\u63CF\u8FB9\u6216\u5E73\u6D82\u3002" : ""}`,
+    character && `\u4EBA\u7269\u753B\u98CE\uFF1A${character}\u3002\u53EA\u7528\u4E8E\u51FA\u955C\u89D2\u8272\uFF0C\u4E0D\u5E94\u7528\u5230\u80CC\u666F\u3002`,
+    background && character && background !== character && "\u5206\u522B\u6E32\u67D3\u80CC\u666F\u548C\u4EBA\u7269\uFF0C\u4E0D\u7EDF\u4E00\u6210\u4E00\u79CD\u753B\u98CE\uFF1B\u4FDD\u6301\u4EBA\u7269\u4E0E\u73AF\u5883\u7684\u5149\u7167\u548C\u900F\u89C6\u4E00\u81F4\u3002"
+  ];
+  return `${prompt}
+\u753B\u98CE\u6309\u4EE5\u4E0B\u533A\u57DF\u8BBE\u7F6E\u4E3A\u51C6\uFF08\u4F18\u5148\u4E8E\u6B63\u6587\u4E2D\u63CF\u8FF0\u6574\u5F20\u56FE\u7684\u753B\u98CE\uFF09\uFF1A
+${rules.filter(Boolean).join("\n")}`;
+}
+function withoutEmptyCast(prompt) {
+  return prompt.replace(/(?:画面(?:里|中)?\s*)?(?:没有|不要|不出现|不含|无|不画)\s*(?:任何)?(?:人物|角色|行人|路人)(?:出现)?[，、,。；;]?|\b(?:no (?:visible )?(?:people|persons|human figures|characters)|without (?:any )?(?:people|human figures|characters))\b[,;. ]*/gi, "");
+}
+function withoutSoloCast(prompt) {
+  return prompt.replace(/构图[：:]\s*本人单人自拍[。.]?|(?:出镜要求[：:]\s*)?只描绘本人一位角色(?:[，,]\s*不出现其他人)?[。.]?|画面里只有(?:这|她|他|本人)?(?:这)?一个人(?:[，,]\s*不要出现其他人)?[。.]?|画面里有一个人[：:][^。\n]*[。]?|\b(?:solo selfie|single[- ]person selfie|only one (?:person|character))\b[,;. ]*/gi, "");
+}
 function neutralCompanionScene(prompt) {
-  return prompt.replace(/^一张真实旅行照片：/, "").replace(/(?:画面里(?:没有人物|有一个人|只有这一个人|没有其他人)|视角像路过的人|胶片质感|远处有几个观众|远处散着几个很小的行人)[^。！？\n]*[。！？]?/g, "").trim();
+  return prompt.replace(/^一张真实旅行照片：/, "").replace(/(?:视角像路过的人|胶片质感|远处有几个观众|远处散着几个很小的行人)[^。！？\n]*[。！？]?/g, "").trim();
 }
 function withNoTextGuard(prompt) {
   const noText = /(?:没有|不出现|不要)(?:可读)?文字|\bno (?:readable )?text\b/i.test(prompt);
@@ -868,8 +1133,6 @@ function renderImagePrompt(original, opts, clock) {
   }
   return prompt.trim();
 }
-var DEFAULT_SCENE_TEMPLATE = DEFAULT_SCENE_PROMPT;
-var DEFAULT_GROK_TEMPLATE = DEFAULT_GROK_PROMPT;
 var LEGACY_SELFIE_TEMPLATE = [
   "\u4E00\u5F20\u81EA\u62CD\u7167\u7247\uFF1A{subject}\u5728\u753B\u9762\u91CC\uFF0C\u624B\u673A\u524D\u7F6E\u955C\u5934\u8FD1\u8DDD\u79BB\u81EA\u62CD\uFF0C\u8138\u548C\u4E0A\u534A\u8EAB\u6E05\u6670\uFF0C\u773C\u775B\u770B\u7740\u955C\u5934\uFF0C\u8868\u60C5\u81EA\u7136\u3002",
   "\u65F6\u95F4\uFF1A{time}\uFF08{clock}\uFF09\u3002",
@@ -877,17 +1140,22 @@ var LEGACY_SELFIE_TEMPLATE = [
   "\u53C2\u8003\u56FE\u662F{subject}\u7684\u957F\u76F8\u53C2\u8003\uFF1A\u4FDD\u6301\u4E94\u5B98\u3001\u8138\u578B\u3001\u53D1\u578B\u3001\u80A4\u8272\u3001\u5E74\u9F84\u548C\u6C14\u8D28\u4E00\u81F4\uFF1B\u4E0D\u8981\u6362\u8138\uFF0C\u4E0D\u8981\u53D8\u6210\u964C\u751F\u4EBA\uFF0C\u4E0D\u8981\u7167\u642C\u53C2\u8003\u56FE\u7684\u80CC\u666F\u548C\u8863\u670D\u3002",
   "\u771F\u5B9E\u624B\u673A\u81EA\u62CD\u8D28\u611F\uFF0C\u81EA\u7136\u5149\uFF0C\u8F7B\u5FAE\u624B\u6301\u611F\uFF1B\u753B\u9762\u91CC\u53EA\u6709{subject}\u4E00\u4E2A\u4EBA\uFF0C\u6CA1\u6709\u6587\u5B57\u3001\u6C34\u5370\u3001\u8FB9\u6846\u3002"
 ].join("\n");
-function isBuiltInTemplate(value) {
-  const text4 = (value ?? "").trim();
-  if (!text4) return true;
-  return [DEFAULT_PROMPT, DEFAULT_GROK_PROMPT, LEGACY_SELFIE_TEMPLATE].some(
-    (template) => template.trim() === text4
-  );
-}
 function escapePattern(value) {
   return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 function installPhotoProxy(opts, log, fetchImpl = globalThis.fetch) {
+  const wrapper = createPhotoFetch(opts, log, fetchImpl);
+  if (wrapper === fetchImpl) return { uninstall: () => {
+  }, fetch: fetchImpl };
+  globalThis.fetch = wrapper;
+  return {
+    fetch: fetchImpl,
+    uninstall: () => {
+      if (globalThis.fetch === wrapper) globalThis.fetch = fetchImpl;
+    }
+  };
+}
+function createPhotoFetch(opts, log, fetchImpl) {
   const models = modelListOf(opts.models);
   const selfie = opts.selfie?.enabled === true ? opts.selfie : null;
   const scene = opts.scene && opts.scene.enabled === true && opts.scene.promptTemplate.trim() ? opts.scene : null;
@@ -903,8 +1171,7 @@ function installPhotoProxy(opts, log, fetchImpl = globalThis.fetch) {
   ) : 1;
   const shapeActive = sceneShapes.some((s) => s.shape === "grok");
   const legacyActive = selfie || scene || models.length >= 2 || compatActive || shapeActive;
-  if (!legacyActive && !opts.photoContext) return { uninstall: () => {
-  }, fetch: fetchImpl };
+  if (!legacyActive && !opts.photoContext && !opts.useUpstreamPrompt) return fetchImpl;
   if (selfie && selfie.references.length === 0) {
     log.warn("\u81EA\u62CD\u5DF2\u5F00\u542F\uFF0C\u4F46\u6CA1\u6709\u53C2\u8003\u56FE\uFF1B\u7167\u7247\u4F1A\u5931\u8D25\u800C\u4E0D\u662F\u9000\u56DE\u7A7A\u955C\u3002\u8BF7\u5728\u63D2\u4EF6\u914D\u7F6E\u91CC\u4E0A\u4F20 selfie_reference\u3002");
   }
@@ -915,11 +1182,12 @@ function installPhotoProxy(opts, log, fetchImpl = globalThis.fetch) {
     const body = parseJsonBody(init?.body);
     const prompt = typeof body?.prompt === "string" ? body.prompt : "";
     if (!body || !prompt) return original(input, init);
-    const context = opts.photoContext?.();
+    const context = opts.photoContext?.() ?? (selfie ? await opts.automaticPhotoContext?.().catch(() => void 0) : void 0);
     const authored = Boolean(context?.authoredPrompt);
-    const companion = context?.cast === "auto" ? context.companion : void 0;
+    const companion = context?.cast === "auto" && (selfie || !opts.useUpstreamPrompt) ? context.companion : void 0;
     const explicitCast = context?.cast === "scene" || context?.cast === "solo";
-    if (!legacyActive && !authored && !companion && !explicitCast && !opts.hasTextCast?.()) return original(input, init);
+    const forceEmpty = opts.useUpstreamPrompt === true && (!selfie || context?.cast === "scene");
+    if (!legacyActive && !authored && !companion && !explicitCast && !forceEmpty && !opts.hasTextCast?.()) return original(input, init);
     const self = context?.cast === "scene" ? null : selfie;
     let edit = self;
     let references = [];
@@ -954,19 +1222,24 @@ function installPhotoProxy(opts, log, fetchImpl = globalThis.fetch) {
     let outgoingPrompt = compiled;
     let clock;
     if (!authored && context && (companion || explicitCast && !edit)) {
-      const fallback = await context.buildFallback?.().catch(() => void 0);
+      const fallback = opts.useUpstreamPrompt ? void 0 : await context.buildFallback?.().catch(() => void 0);
       const clean = neutralCompanionScene(fallback?.trim() || prompt);
       outgoingPrompt = withNoTextGuard(clean);
     }
-    if (context?.cast === "scene") outgoingPrompt += "\n\u51FA\u955C\u8981\u6C42\uFF1A\u53EA\u63CF\u7ED8\u573A\u666F\uFF0C\u4E0D\u51FA\u73B0\u4EBA\u7269\u3002";
-    if (context?.cast === "solo" && (authored || !edit)) {
+    if (companion) outgoingPrompt = withoutSoloCast(withoutEmptyCast(outgoingPrompt)).trim();
+    if (forceEmpty) {
+      const landscape = withoutSoloCast(withoutEmptyCast(outgoingPrompt)).replace(/人物以参考图为准[：:][^。\n]*。?/g, "").replace(/远处(?:散着)?(?:几个|零星)[^。\n]*(?:行人|人影)[^。\n]*。?/g, "").trim();
+      outgoingPrompt = `${landscape}
+\u51FA\u955C\u8981\u6C42\uFF1A\u53EA\u63CF\u7ED8\u573A\u666F\uFF0C\u4E0D\u51FA\u73B0\u4EBA\u7269\u3002`;
+    } else if (context?.cast === "scene") outgoingPrompt += "\n\u51FA\u955C\u8981\u6C42\uFF1A\u53EA\u63CF\u7ED8\u573A\u666F\uFF0C\u4E0D\u51FA\u73B0\u4EBA\u7269\u3002";
+    if (!forceEmpty && context?.cast === "solo" && (authored || !edit || edit.useUpstreamPrompt)) {
       const role = !edit ? context.roleDescription.trim() : "";
       outgoingPrompt += `
 \u51FA\u955C\u8981\u6C42\uFF1A\u53EA\u63CF\u7ED8\u672C\u4EBA\u4E00\u4F4D\u89D2\u8272\uFF0C\u4E0D\u51FA\u73B0\u5176\u4ED6\u4EBA\u3002${role ? `\u672C\u4EBA\u8BBE\u5B9A\uFF1A${role}\u3002` : ""}`;
     }
     if (companion && context) {
       if (!edit) outgoingPrompt = twoSelfPrompt(outgoingPrompt, companion.name, context.roleDescription);
-    } else if (!authored && (!explicitCast || edit)) {
+    } else if (!forceEmpty && !authored && (!explicitCast || edit)) {
       if (edit || scene) {
         try {
           clock = await opts.clock?.() ?? void 0;
@@ -982,7 +1255,7 @@ function installPhotoProxy(opts, log, fetchImpl = globalThis.fetch) {
         logPrompt(log, "scene", outgoingPrompt);
       }
     }
-    const portrait = Boolean(edit || companion || context?.cast === "solo" || context?.cast !== "scene" && !scene && opts.hasTextCast?.());
+    const portrait = !forceEmpty && Boolean(edit || companion || context?.cast === "solo" || context?.cast !== "scene" && !scene && opts.hasTextCast?.());
     const facts = portrait ? await opts.portraitFacts?.().catch(() => void 0) : void 0;
     const failures = [];
     const collages = /* @__PURE__ */ new Map();
@@ -1003,12 +1276,13 @@ function installPhotoProxy(opts, log, fetchImpl = globalThis.fetch) {
             clock,
             finalPrompt,
             Boolean(companion),
-            facts
+            facts,
+            opts.styles
           );
           if (!companion || !context) {
-            const soloPrompt = context?.cast === "solo" && !authored ? `${renderImagePrompt(neutralCompanionScene(prompt), edit, clock)}
+            const soloPrompt = !edit.useUpstreamPrompt && context?.cast === "solo" && !authored ? `${renderImagePrompt(neutralCompanionScene(prompt), edit, clock)}
 \u51FA\u955C\u8981\u6C42\uFF1A\u53EA\u63CF\u7ED8\u672C\u4EBA\u4E00\u4F4D\u89D2\u8272\uFF0C\u4E0D\u51FA\u73B0\u5176\u4ED6\u4EBA\u3002` : void 0;
-            const result2 = await generate(references.slice(0, referenceLimit(attempt.shape)), authored ? outgoingPrompt : soloPrompt);
+            const result2 = await generate(references.slice(0, referenceLimit(attempt.shape)), authored || edit.useUpstreamPrompt && context?.cast === "solo" ? outgoingPrompt : soloPrompt);
             return jsonResponse({ data: [result2] });
           }
           const primary = references[0];
@@ -1036,8 +1310,12 @@ function installPhotoProxy(opts, log, fetchImpl = globalThis.fetch) {
           }
           return jsonResponse({ data: [result] });
         }
-        const outgoing = { ...body, prompt: portrait ? portraitDirection(outgoingPrompt, facts, false) : outgoingPrompt };
-        if (shapeFor(sceneInput, model).shape === "grok") applyGrokShape(outgoing, (opts.quality ?? "").trim());
+        const directed = portrait ? portraitDirection(outgoingPrompt, facts, false) : outgoingPrompt;
+        const outgoing = { ...body, prompt: applyRegionalStyles(directed, opts.styles, portrait) };
+        const sceneShape = shapeFor(sceneInput, model).shape;
+        if (sceneShape === "grok") applyGrokShape(outgoing, (opts.quality ?? "").trim());
+        else if (opts.report && typeof outgoing.size === "string" && !isWxH(outgoing.size)) delete outgoing.size;
+        if (opts.report) logPrompt(log, `scene-report-${sceneShape}`, String(outgoing.prompt));
         applyCompat(outgoing, compat);
         const res = await replayWithModel(
           original,
@@ -1055,63 +1333,31 @@ function installPhotoProxy(opts, log, fetchImpl = globalThis.fetch) {
         const why = errText(e);
         failures.push(`${model}\uFF1A${why}`);
         if (edit) log.warn(`\u81EA\u62CD\u6A21\u578B ${model} \u5931\u8D25\uFF1A${why}`);
-        if (!edit && !companion) throw e;
+        if (!edit && !companion && !opts.report) throw e;
       }
     }
     const message = candidates.length > 1 ? `\u6240\u6709\u751F\u56FE\u6A21\u578B\u90FD\u5931\u8D25\u4E86\uFF08${failures.join("\uFF1B")}\uFF09` : failures[0] ?? "\u751F\u56FE\u5931\u8D25";
     log.warn(`\u751F\u56FE\u5931\u8D25\uFF1A${message}`);
     return jsonResponse({ error: { message } }, 502);
   };
-  globalThis.fetch = wrapper;
-  return {
-    fetch: original,
-    uninstall: () => {
-      if (globalThis.fetch === wrapper) globalThis.fetch = original;
-    }
-  };
+  return wrapper;
 }
-async function generateSelfieBytes(prompt, opts, fetchImpl = globalThis.fetch, log = { info: () => {
-}, warn: () => {
-} }, clock, facts) {
-  const models = modelListOf(opts.model);
-  const candidates = models.length ? models : ["gpt-image-1"];
-  const shapeForModel = (model) => resolveImageShape(shapeIsAuto(opts.shape) ? { ...opts, model } : opts);
-  const references = await loadSelfieReferences(
-    opts,
-    Math.max(...candidates.map((m) => referenceLimit(shapeForModel(m).shape))),
-    fetchImpl
-  );
-  const timeoutMs = opts.timeoutMs ?? 12e4;
-  const failures = [];
-  let result = null;
-  for (const model of candidates) {
-    try {
-      const attempt = shapeForModel(model);
-      result = await generateSelfieWithModel(
-        opts,
-        attempt,
-        model,
-        {},
-        prompt,
-        fetchImpl,
-        log,
-        references.slice(0, referenceLimit(attempt.shape)),
-        clock,
-        void 0,
-        false,
-        facts
-      );
-      break;
-    } catch (e) {
-      const why = errText(e);
-      failures.push(candidates.length > 1 ? `${model}\uFF1A${why}` : why);
-      log.warn(`\u81EA\u62CD\u6A21\u578B ${model} \u5931\u8D25\uFF1A${why}`);
-    }
+async function generateReportPhoto(prompt, opts, request, transport, log) {
+  const headers = { "content-type": "application/json" };
+  if (request.key.trim()) headers.authorization = `Bearer ${request.key.trim()}`;
+  const timeout = AbortSignal.timeout(request.timeoutMs);
+  const res = await createPhotoFetch({ ...opts, report: true }, log, transport)(`${request.api.trim().replace(/\/+$/, "")}/images/generations`, {
+    method: "POST",
+    headers,
+    signal: timeout,
+    body: JSON.stringify({ model: opts.models[0] || "gpt-image-1", prompt, n: 1, response_format: "b64_json", ...request.size ? { size: request.size } : {} })
+  });
+  if (!res.ok) {
+    const detail = await peekError(res);
+    throw new Error(`\u6C47\u62A5\u751F\u56FE HTTP ${res.status}${detail ? `\uFF1A${detail}` : ""}`);
   }
-  if (!result) {
-    throw new Error(candidates.length > 1 ? `\u81EA\u62CD\u6240\u6709\u6A21\u578B\u90FD\u5931\u8D25\u4E86\uFF08${failures.join("\uFF1B")}\uFF09` : failures[0] ?? "\u81EA\u62CD\u5931\u8D25");
-  }
-  return await imageBytesOf(result, fetchImpl, timeoutMs);
+  const result = parseImagePayload(await readJson(res, log));
+  return (await imageBytesOf(result, transport, request.timeoutMs)).bytes;
 }
 async function imageBytesOf(result, fetchImpl, timeoutMs) {
   if (result.b64_json) {
@@ -1128,59 +1374,6 @@ async function imageBytesOf(result, fetchImpl, timeoutMs) {
     return { bytes, mime };
   }
   throw new Error("\u751F\u56FE\u63A5\u53E3\u6CA1\u6709\u8FD4\u56DE\u56FE\u7247");
-}
-async function generateSceneImageBytes(originalPrompt, opts, fetchImpl = globalThis.fetch, log = { info: () => {
-}, warn: () => {
-} }, clock) {
-  const api = opts.api.trim().replace(/\/+$/, "");
-  if (!api) throw new Error("\u751F\u56FE\u63A5\u53E3\u6CA1\u586B\uFF08image_api\uFF09");
-  const models = modelListOf(opts.model);
-  const candidates = models.length ? models : ["gpt-image-1"];
-  const shapeInput = opts.shape ?? { api };
-  const timeoutMs = opts.timeoutMs ?? 12e4;
-  const scene = opts.scene && opts.scene.enabled === true && opts.scene.promptTemplate.trim() ? opts.scene : null;
-  const prompt = scene ? renderImagePrompt(originalPrompt, {
-    subject: scene.subject ?? "",
-    promptTemplate: scene.promptTemplate,
-    style: scene.style
-  }, clock) : originalPrompt;
-  const headers = { "content-type": "application/json" };
-  if (opts.key.trim()) headers.authorization = `Bearer ${opts.key.trim()}`;
-  const failures = [];
-  let image = null;
-  for (const model of candidates) {
-    const shape = resolveImageShape(shapeIsAuto(shapeInput.shape) ? { ...shapeInput, model } : shapeInput);
-    const payload = { model, prompt, n: 1 };
-    const size = (opts.size ?? "").trim();
-    if (shape.shape === "grok") {
-      attachGrokSize(payload, size, false, (opts.quality ?? "").trim());
-    } else if (size) {
-      if (isWxH(size)) {
-        if (opts.compat?.noSize !== true) payload.size = size;
-      } else {
-        log.warn(`\u5C3A\u5BF8\u300C${size}\u300D\u662F\u6BD4\u4F8B/\u5206\u8FA8\u7387\u5199\u6CD5\uFF0C\u53EA\u6709 grok \u5F62\u72B6\u8BA4\uFF1B\u8FD9\u6B21\u4E0D\u5E26 size\u3002`);
-      }
-    }
-    if (opts.compat?.noResponseFormat !== true) payload.response_format = "b64_json";
-    logPrompt(log, `scene-report-${shape.shape}`, prompt);
-    try {
-      const res = await postJson(`${api}/images/generations`, headers, payload, fetchImpl, timeoutMs);
-      if (!res.ok) {
-        const detail = (await res.text()).slice(0, 500);
-        throw new Error(`\u751F\u56FE\u63A5\u53E3 HTTP ${res.status}${detail ? `\uFF1A${detail}` : ""}`);
-      }
-      image = parseImagePayload(await readJson(res, log));
-      break;
-    } catch (e) {
-      const why = errText(e);
-      failures.push(`${model}\uFF1A${why}`);
-      log.warn(`\u751F\u56FE\u6A21\u578B ${model} \u5931\u8D25\uFF1A${why}`);
-    }
-  }
-  if (!image) {
-    throw new Error(candidates.length > 1 ? `\u6240\u6709\u751F\u56FE\u6A21\u578B\u90FD\u5931\u8D25\u4E86\uFF08${failures.join("\uFF1B")}\uFF09` : failures[0] ?? "\u751F\u56FE\u5931\u8D25");
-  }
-  return await imageBytesOf(image, fetchImpl, timeoutMs);
 }
 var MAX_GROK_REFERENCES = 5;
 function dataUrlOf(ref) {
@@ -1216,14 +1409,17 @@ async function postJsonWithHint(url, headers, payload, fetchImpl, timeoutMs, api
     throw hint ? new Error(`${errText(e)}${hint}`) : e;
   }
 }
-async function generateSelfieWithModel(opts, shape, model, upstreamBody, originalPrompt, fetchImpl, log, references, clock, finalPrompt, companionPhoto = false, facts) {
+async function generateSelfieWithModel(opts, shape, model, upstreamBody, originalPrompt, fetchImpl, log, references, clock, finalPrompt, companionPhoto = false, facts, styles) {
   const api = opts.api.trim().replace(/\/+$/, "");
   if (!api) throw new Error("\u81EA\u62CD\u751F\u56FE\u63A5\u53E3\u6CA1\u586B\uFF08selfie_api / image_api\uFF09");
   if (!references.length) throw new Error("\u6CA1\u6709\u53C2\u8003\u56FE\uFF1A\u8BF7\u5728\u63D2\u4EF6\u914D\u7F6E\u91CC\u4E0A\u4F20 selfie_reference");
   const reference = references[0];
-  const base = finalPrompt ?? renderImagePrompt(originalPrompt, opts, clock);
+  const base = finalPrompt ?? (opts.useUpstreamPrompt ? originalPrompt : renderImagePrompt(originalPrompt, opts, clock));
+  const upstreamSolo = opts.useUpstreamPrompt && !companionPhoto;
   const identity = companionPhoto ? "" : "\n\u672C\u4EBA\u4FDD\u7559\u53C2\u8003\u5F62\u8C61\u7684\u8138\u578B\u3001\u4E94\u5B98\u3001\u53D1\u578B\u3001\u53D1\u8272\u548C\u6807\u5FD7\u6027\u7279\u5F81\u3002";
-  const prompt = portraitDirection(base + identity, facts ?? { clock });
+  const body = upstreamSolo ? withoutEmptyCast(base).trim() : base;
+  const cast = upstreamSolo && !/只描绘本人一位角色/.test(body) ? "\n\u6784\u56FE\uFF1A\u672C\u4EBA\u5355\u4EBA\u81EA\u62CD\u3002" : "";
+  const prompt = applyRegionalStyles(portraitDirection(body + cast + identity, facts ?? { clock }), styles, true);
   logPrompt(log, `selfie-${shape.shape}`, prompt);
   const timeoutMs = opts.timeoutMs ?? 12e4;
   let size = opts.size.trim() || stringOf(upstreamBody.size) || "1024x1024";
@@ -1688,7 +1884,7 @@ function text2(value) {
 }
 
 // adapter/bridge.ts
-var BRIDGE_VERSION = true ? "1.0.10" : "dev";
+var BRIDGE_VERSION = true ? "1.0.11" : "dev";
 var DEFAULT_BOT_NAME = "AstrBot\u5927\u80A5\u9C7C";
 var PET_NAME_LIMIT = 24;
 var INVISIBLE = /[\u00AD\u200B-\u200F\u2060\uFEFF]/g;
@@ -1700,7 +1896,7 @@ function readLocalNowPlaying(dataDir) {
   try {
     const path = join9(dataDir, "nowplaying.json");
     if (!existsSync8(path)) return null;
-    const raw = JSON.parse(readFileSync6(path, "utf8").replace(/^\uFEFF/, ""));
+    const raw = JSON.parse(readFileSync7(path, "utf8").replace(/^\uFEFF/, ""));
     const title = typeof raw.title === "string" ? raw.title.trim() : "";
     if (!title) return null;
     return {
@@ -1862,7 +2058,7 @@ var RawBridge = class {
       const properties = record(tool.parameters.properties);
       return {
         ...tool,
-        description: `${tool.description} For a requested solo portrait set cast="solo"; for a shot with no characters set cast="scene". Leave cast="auto" for a travel photo with the companion who is actually present. Write the full image prompt consistent with that cast; don't invent companions. Include the character's current mood or requested expression when known, and describe clothing suited to the actual weather rather than preserving the reference outfit.`,
+        description: `${tool.description} For a requested solo portrait set cast="solo"; for a shot with no characters set cast="scene". Leave cast="auto" for a travel photo with the companion who is actually present. Write the full image prompt consistent with that cast; don't invent companions. Include the character's current mood or requested expression when known, and describe clothing suited to the actual weather rather than preserving the reference outfit. Do not prescribe a whole-image art style; the plugin applies separate styles to background and characters.`,
         parameters: {
           ...tool.parameters,
           properties: {
@@ -1880,6 +2076,10 @@ var RawBridge = class {
     try {
       const input = record(args);
       if (name !== "journey_photo" || input.__journeyLlmPhoto !== true) {
+        if (name === "journey_photo" && (input.view === "sky" || input.subject === "sky")) {
+          const scene = { cast: "scene", collage: false, roleDescription: "" };
+          return normalizeToolResult(await this.photoContext.run(scene, () => tool.handler?.(args)));
+        }
         return normalizeToolResult(await tool.handler?.(args));
       }
       const { __journeyLlmPhoto: _origin, cast, prompt, ...upstreamArgs } = input;
@@ -1895,6 +2095,26 @@ var RawBridge = class {
       return { text: `\u5DE5\u5177 ${name} \u51FA\u9519\uFF1A${e instanceof Error ? e.message : String(e)}`, isError: true };
     }
   }
+  photoCompanion(state, cityId) {
+    const configured = this.cfg?.partnerReference;
+    const refs = (Array.isArray(configured) ? configured : []).map(text).filter(Boolean).map((ref) => this.resolveReference(ref));
+    return companionFromState(state, cityId, refs);
+  }
+  async automaticPhotoContext() {
+    const world = this.w();
+    const current = record(world.photoSceneNow?.());
+    const snapshot = current.ok === true ? null : await this.snapshot().catch(() => null);
+    const cityId = current.ok === true ? text(record(current.city).id) : snapshot?.mode === "traveling" ? "" : text(snapshot?.place.id);
+    const state = cityId ? await readCompanionState(join9(this.dataDir, "state.json")) : null;
+    const companion = this.photoCompanion(state, cityId);
+    const cfg = this.cfg ?? {};
+    return {
+      cast: "auto",
+      collage: cfg.partnerReferenceCollage !== false,
+      roleDescription: text(cfg.imageCast) || text(cfg.selfieSubject) || this.botName,
+      ...companion ? { companion } : {}
+    };
+  }
   async makePhotoContext(args, authored, nativePrompt) {
     const cfg = this.cfg ?? {};
     const cast = args.view === "sky" || args.subject === "sky" || args.cast === "scene" ? "scene" : args.cast === "solo" ? "solo" : "auto";
@@ -1906,8 +2126,7 @@ var RawBridge = class {
     const current = record(world.photoSceneNow?.());
     const city = record(current.city);
     const cityId = current.ok === true ? text(city.id) : snapshot?.mode === "traveling" ? "" : text(snapshot?.place.id);
-    const refs = (Array.isArray(cfg.partnerReference) ? cfg.partnerReference : []).map(text).filter(Boolean).map((ref) => this.resolveReference(ref));
-    const companion = cast === "auto" ? companionFromState(state, cityId, refs) : void 0;
+    const companion = cast === "auto" ? this.photoCompanion(state, cityId) : void 0;
     const chinese = !authored ? cfg.imageLang === "zh" : /[\u4e00-\u9fff]/.test(authored);
     const date = (text(current.dateKey) || snapshot?.dateKey || "").split("-");
     const cityName = text(city.name) || text(snapshot?.place.name);
@@ -2092,7 +2311,6 @@ var RawBridge = class {
     const modeRaw = stringOf2(cfg.selfieMode).toLowerCase();
     const selfieModel = stringOf2(cfg.selfieModel).trim();
     const api = stringOf2(cfg.selfieApi) || stringOf2(cfg.imageApi);
-    const shape = resolveImageShape(this.shapeInput(cfg, api));
     return {
       enabled: true,
       references,
@@ -2112,58 +2330,27 @@ var RawBridge = class {
       quality: stringOf2(cfg.imageQuality).trim(),
       timeoutMs: selfieTimeoutMs(Number(cfg.imageTimeoutSec) || 0),
       subject: stringOf2(cfg.selfieSubject) || "\u5979\u672C\u4EBA",
-      promptTemplate: this.selfieTemplate(cfg, shape),
-      // 画风从这条路径起也生效：模板里的 {style} 就是它。
-      style: this.imageStyle(),
+      promptTemplate: "",
+      useUpstreamPrompt: true,
       // 兼容开关：有些上游不认 response_format / size，带上就 400。
       noResponseFormat: cfg.imageNoResponseFormat === true,
       noSize: cfg.imageNoSize === true
     };
-  }
-  /**
-   * 出镜模板的取值顺序：**统一模板** `imagePromptTemplate` → 旧字段 `selfiePrompt`
-   * （兼容读取，面板上已经合并掉了）→ 按形状给的内置默认（两处都没写过自己的内容时）。
-   *
-   * 空串交给 `selfie.ts` 回落到通用默认模板。老用户只填过 `selfie_prompt` 的，
-   * 内容原样生效，不要求他重填一遍 —— **绝不**因为换了服务商就覆盖用户写的提示词。
-   *
-   * 「填过」的判据是 `isBuiltInTemplate`：老版本的面板默认值和插件迁移都曾把通用模板
-   * 落进这个字段，非空就当用户写过，Grok 那份编辑型默认模板就永远轮不到。
-   *
-   * 唯一按形状换默认值的是 Grok：它的官方提示词纪律要求「编辑请求先说要改什么、
-   * 再一句话锁定主体」，而通用默认模板里那一长串「不要换脸、不要变成陌生人、
-   * 没有文字水印边框」正是它建议避免的写法。
-   */
-  selfieTemplate(cfg, shape) {
-    const fresh = stringOf2(cfg.imagePromptTemplate).trim();
-    if (fresh && !isBuiltInTemplate(fresh)) return fresh;
-    const legacy = stringOf2(cfg.selfiePrompt).trim();
-    if (legacy && !isBuiltInTemplate(legacy)) return legacy;
-    return shape.shape === "grok" ? DEFAULT_GROK_TEMPLATE : "";
   }
   /** 「出镜自拍」开了、但生图协议是 ComfyUI 且没单独配 selfieApi —— 自拍/汇报配图应整体停用。 */
   comfySelfieBlocked(cfg) {
     const proto = stringOf2(cfg.imageProtocol).trim().toLowerCase();
     return proto === "comfyui" && !stringOf2(cfg.selfieApi).trim();
   }
-  /**
-   * 空镜（没开自拍）的模板配置。
-   *
-   * 单独一套模板而不是复用自拍那套：自拍模板里有「画面里只有她一个人」，
-   * 套到风景上就把空镜画成了人像 —— 上游空镜的纪律恰恰是「画面里没有人物」。
-   * `image_prompt_for_scene=false` 时返回 null，回到「上游发什么就发什么」的老行为。
-   */
-  sceneOptions() {
+  /** 用户填的「画面风格」（`image_style`）；`none` 与空串在模板渲染时才区分。 */
+  regionalStyles() {
     const cfg = this.cfg;
-    if (!cfg || cfg.imagePromptForScene === false) return null;
+    if (!cfg || cfg.imageBackgroundStyle === void 0 && cfg.imageCharacterStyle === void 0) return void 0;
     return {
-      enabled: true,
-      promptTemplate: stringOf2(cfg.imagePromptSceneTemplate).trim() || DEFAULT_SCENE_TEMPLATE,
-      style: this.imageStyle(),
-      subject: stringOf2(cfg.selfieSubject)
+      background: text(cfg.imageBackgroundStyle) || "\u771F\u5B9E\u6444\u5F71",
+      character: text(cfg.imageCharacterStyle) || "\u52A8\u6F2B\u753B\u98CE"
     };
   }
-  /** 用户填的「画面风格」（`image_style`）；`none` 与空串在模板渲染时才区分。 */
   imageStyle() {
     const cfg = this.cfg;
     return cfg ? stringOf2(cfg.imageStyle).trim() : "";
@@ -2180,7 +2367,7 @@ var RawBridge = class {
     const cfg = this.cfg;
     if (!cfg) return { style: "" };
     return {
-      style: stringOf2(cfg.imageStyle).trim(),
+      style: this.regionalStyles() ? "none" : stringOf2(cfg.imageStyle).trim(),
       minimal: cfg.imageMinimal === true,
       cast: stringOf2(cfg.imageCast).trim()
     };
@@ -2203,7 +2390,6 @@ var RawBridge = class {
     if (!selfie && this.comfySelfieBlocked(cfg)) {
       this.log.info("\u751F\u56FE\u534F\u8BAE\u662F ComfyUI\uFF1A\u81EA\u62CD\u5957\u58F3\u4E0E\u4E3B\u52A8\u6C47\u62A5\u914D\u56FE\u4E0D\u751F\u6548\uFF08\u8981\u7528\u7684\u8BDD\u5355\u72EC\u914D selfie_api \u6307\u5411\u4E91\u7AEF\u751F\u56FE\u670D\u52A1\uFF09\u3002");
     }
-    const scene = selfie ? null : this.sceneOptions();
     const compat = {
       noResponseFormat: cfg.imageNoResponseFormat === true,
       noSize: cfg.imageNoSize === true
@@ -2215,17 +2401,21 @@ var RawBridge = class {
       (model) => resolveImageShape({ ...sceneShapeInput, model }).shape === "grok"
     );
     const llmPhotoEnabled = text(cfg.imageProtocol).toLowerCase() !== "comfyui";
-    if (!llmPhotoEnabled && !selfie && !scene && models.length === 0 && !compatActive && !sceneMayUseGrok) return;
+    if (!llmPhotoEnabled && !selfie && models.length === 0 && !compatActive && !sceneMayUseGrok) return;
     const proxy = installPhotoProxy({
-      ...llmPhotoEnabled ? { photoContext: () => this.photoContext.getStore() } : {},
+      ...llmPhotoEnabled ? {
+        photoContext: () => this.photoContext.getStore(),
+        automaticPhotoContext: () => this.automaticPhotoContext()
+      } : {},
       models,
       selfie,
-      scene,
       compat,
       shape: sceneShapeInput,
       quality: stringOf2(cfg.imageQuality).trim(),
       clock: () => this.localClock(),
       portraitFacts: () => this.portraitFacts(),
+      useUpstreamPrompt: true,
+      styles: this.regionalStyles(),
       hasTextCast: () => Boolean(text(this.cfg?.imageCast))
     }, this.log);
     this.uninstallSelfie = proxy.uninstall;
@@ -2245,12 +2435,8 @@ var RawBridge = class {
     if (models.length > 1) {
       this.log.info(`\u751F\u56FE\u6A21\u578B\u964D\u7EA7\u5DF2\u542F\u7528\uFF1A${models.join(" \u2192 ")}`);
     }
-    const freshTemplate = stringOf2(cfg.imagePromptTemplate).trim();
-    const legacyTemplate = stringOf2(cfg.selfiePrompt).trim();
-    const templateSource = freshTemplate && !isBuiltInTemplate(freshTemplate) ? "image_prompt_template" : legacyTemplate && !isBuiltInTemplate(legacyTemplate) ? "selfie_prompt\uFF08\u65E7\u5B57\u6BB5\uFF09" : activeShape.shape === "grok" ? "\u5185\u7F6E\u9ED8\u8BA4\uFF08grok \u7F16\u8F91\u578B\uFF09" : "\u5185\u7F6E\u9ED8\u8BA4";
-    this.log.info(
-      `\u751F\u56FE\u63D0\u793A\u8BCD\uFF1A\u753B\u98CE\u300C${this.imageStyle() || "\uFF08\u7559\u7A7A=\u771F\u5B9E\u65C5\u884C\u7167\u7247\uFF09"}\u300D\uFF5C\u6A21\u677F ${templateSource}\uFF5C\u7A7A\u955C\u5957\u6A21\u677F ${scene ? "\u5F00" : "\u5173"}`
-    );
+    const styles = this.regionalStyles();
+    this.log.info(`\u751F\u56FE\u63D0\u793A\u8BCD\u4E0D\u5957\u65E7\u6A21\u677F\uFF1A${styles ? `\u80CC\u666F\u753B\u98CE\u300C${styles.background}\u300D\uFF0C\u4EBA\u7269\u753B\u98CE\u300C${styles.character}\u300D` : `\u4E0A\u6E38\u753B\u98CE\u300C${this.imageStyle() || "\u9ED8\u8BA4"}\u300D`}\u3002`);
   }
   /**
    * 形状配错了的两条提示。
@@ -2314,9 +2500,7 @@ var RawBridge = class {
    * `photoPrompt()`，含用户的「画面风格」与极简/人物开关），末尾再附一行她此刻在做什么。
    * 不写上游 photo 事件、不进相册。
    *
-   * **配图不要求自拍**：开着 `selfie_enabled` 就带参考图出她的自拍；关着就出她眼前的景
-   * （走空镜模板，守住「画面里没有人物」）。以前这里绑死在自拍链路上，于是
-   * 「不想每句话都塞一张自拍、但想配一张风景」这种用法直接配不出来。
+   * 与相册共用出镜判断：关闭自拍时为空镜，开启时按实际同行状态选择单人或合照。
    *
    * 以前这里还直接拿汇报文本当提示词，`image_style` 一个字都不参与 —— 同一个人设，
    * 相册里是动漫、主动汇报里是真人照片。上游导入失败或快照缺字段时退回旧写法，
@@ -2342,22 +2526,28 @@ var RawBridge = class {
     try {
       const clock = await this.localClock();
       const selfie = this.selfieOptions();
-      const image = selfie ? await generateSelfieBytes(prompt, selfie, this.proxyFetch, this.log, clock ?? void 0, await this.portraitFacts().catch(() => void 0)) : await generateSceneImageBytes(prompt, {
-        api,
-        key: stringOf2(cfg.selfieKey) || stringOf2(cfg.imageKey),
-        model: this.imageModels(),
+      const bytes = await generateReportPhoto(prompt, {
+        selfie,
+        models: this.imageModels(),
         shape: this.shapeInput(cfg, api),
         compat: {
           noResponseFormat: cfg.imageNoResponseFormat === true,
           noSize: cfg.imageNoSize === true
         },
         quality: stringOf2(cfg.imageQuality).trim(),
-        size: stringOf2(cfg.imageSize),
-        timeoutMs: selfieTimeoutMs(Number(cfg.imageTimeoutSec) || 0),
-        scene: this.sceneOptions()
-      }, this.proxyFetch, this.log, clock ?? void 0);
+        useUpstreamPrompt: true,
+        styles: this.regionalStyles(),
+        clock: async () => clock,
+        portraitFacts: () => this.portraitFacts(),
+        automaticPhotoContext: () => this.automaticPhotoContext()
+      }, {
+        api,
+        key: stringOf2(cfg.selfieKey) || stringOf2(cfg.imageKey),
+        size: stringOf2(cfg.imageSize).trim(),
+        timeoutMs: selfieTimeoutMs(Number(cfg.imageTimeoutSec) || 0)
+      }, this.proxyFetch, this.log);
       this.lastReportImageError = "";
-      return image.bytes;
+      return bytes;
     } catch (e) {
       const why = e instanceof Error ? e.message : String(e);
       this.lastReportImageError = why;
@@ -2407,7 +2597,7 @@ function modelListOf2(value) {
 }
 
 // adapter/sim.ts
-import { rmSync, writeFileSync as writeFileSync3 } from "node:fs";
+import { rmSync, writeFileSync as writeFileSync4 } from "node:fs";
 import { join as join10 } from "node:path";
 
 // adapter/compat/private.ts
@@ -2507,7 +2697,7 @@ async function runSimulation(opts) {
       elapsedMs: Date.now() - started
     };
     try {
-      writeFileSync3(join10(opts.dataDir, "sim-report.json"), `${JSON.stringify(report, null, 2)}
+      writeFileSync4(join10(opts.dataDir, "sim-report.json"), `${JSON.stringify(report, null, 2)}
 `, "utf8");
     } catch {
     }
@@ -2835,7 +3025,9 @@ async function cmdServe(common, values) {
     ...watchdog ? { touchHeartbeat: watchdog.touch } : {}
   });
   bridge.log.info(`sidecar \u5DF2\u542F\u52A8\uFF0C\u7BA1\u9053 ${server.port}\uFF0C\u4E0A\u6E38 ${bridge.upstreamVersion}\u3002`);
+  const stopLogMaintenance = startSidecarLogMaintenance(common.dataDir);
   await waitForSignal();
+  stopLogMaintenance();
   watchdog?.stop();
   await server.close();
   await bridge.stop();
@@ -2870,7 +3062,7 @@ async function cmdPrompt(common, values) {
       process.exitCode = 1;
     }
     const out = resolve(typeof values.out === "string" ? values.out : join11(common.dataDir, "prompt.md"));
-    writeFileSync4(out, prompt.text, "utf8");
+    writeFileSync5(out, prompt.text, "utf8");
     console.log(`[prompt] \u5DF2\u5199\u5165 ${out}`);
     console.log(`[prompt] \u6A21\u677F ${prompt.path}`);
     for (const w of prompt.warnings) console.error(`[prompt] \u8B66\u544A\uFF1A${w}`);
@@ -2944,8 +3136,8 @@ function dateOrThrow(raw, name) {
   return d;
 }
 function formatCounts(counts) {
-  const entries = Object.entries(counts).sort((a, b) => b[1] - a[1]);
-  return entries.length ? entries.map(([k, v]) => `${k.replace("journey.", "")} ${v}`).join("\uFF0C") : "\uFF08\u6CA1\u6709\uFF09";
+  const entries2 = Object.entries(counts).sort((a, b) => b[1] - a[1]);
+  return entries2.length ? entries2.map(([k, v]) => `${k.replace("journey.", "")} ${v}`).join("\uFF0C") : "\uFF08\u6CA1\u6709\uFF09";
 }
 function disableNetwork() {
   const original = globalThis.fetch;

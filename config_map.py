@@ -34,7 +34,8 @@ FIELD_MAP: dict[str, str] = {
     # 在日记里写上一段谁都没叫过的车。引擎侧固定 False，见 _force_panel_dropped_defaults()。
     "amap_key": "amapKey",
     "image_api": "imageApi",
-    "image_style": "imageStyle",
+    "image_background_style": "imageBackgroundStyle",
+    "image_character_style": "imageCharacterStyle",
     "image_key": "imageKey",
     # 0.6–0.8 的上游出图链路：协议选择、ComfyUI 工作流、负向提示词、超时、人物、尺寸、水印、目录。
     "image_protocol": "imageProtocol",
@@ -61,12 +62,7 @@ FIELD_MAP: dict[str, str] = {
     "image_no_response_format": "imageNoResponseFormat",
     "image_no_size": "imageNoSize",
     "photo_dir": "photoDir",
-    # 生图提示词模板：面板上只剩「统一模板」+「空镜模板」两项（旧的 selfie_prompt 已合并）。
-    # 「统一模板留空时回退旧 selfie_prompt」只在 adapter/bridge.ts 一处实现，这里不重复；
-    # selfie_prompt 继续映射只为**没跑过迁移**的实例（迁移会把用户填的那份搬进统一模板）。
-    "image_prompt_template": "imagePromptTemplate",
-    "image_prompt_scene_template": "imagePromptSceneTemplate",
-    "image_prompt_for_scene": "imagePromptForScene",
+    # 退役模板只留在隐藏面板字段中保存旧值，不传给引擎。
     # image_model 是列表，单靠 FIELD_MAP 传不过去；在下面统一拆成 imageModels/imageModel。
     "selfie_enabled": "selfieEnabled",
     "selfie_reference": "selfieReference",
@@ -74,7 +70,6 @@ FIELD_MAP: dict[str, str] = {
     "partner_reference": "partnerReference",
     "partner_reference_collage": "partnerReferenceCollage",
     "selfie_subject": "selfieSubject",
-    "selfie_prompt": "selfiePrompt",
     "selfie_api": "selfieApi",
     "selfie_key": "selfieKey",
     "selfie_model": "selfieModel",
@@ -172,6 +167,15 @@ def build_engine_config(
                 "、".join(sorted(str(key) for key in extra_obj)),
             )
         engine.update(extra_obj)
+
+    # 云端由 sidecar 分别约束背景和人物；上游不能再加全画面风格前缀。
+    for key, default in (("imageBackgroundStyle", "真实摄影"), ("imageCharacterStyle", "动漫画风")):
+        engine[key] = str(engine.get(key) or "").strip() or default
+    engine["imageStyle"] = (
+        engine["imageBackgroundStyle"]
+        if str(engine.get("imageProtocol") or "").strip().lower() == "comfyui"
+        else "none"
+    )
 
     # 上游的拍照门槛看 imageApi；只配了 selfieApi 时也让它过闸。
     if not str(engine.get("imageApi") or "").strip() and str(engine.get("selfieApi") or "").strip():

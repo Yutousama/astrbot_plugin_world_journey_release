@@ -25,6 +25,8 @@ from typing import Any
 
 import aiohttp
 
+from .maintenance import append_sidecar_stderr
+
 PLUGIN_DIR = Path(__file__).resolve().parent
 SIDECAR = PLUGIN_DIR / "engine" / "sidecar.mjs"
 UPDATER = PLUGIN_DIR / "engine" / "update.mjs"
@@ -347,15 +349,7 @@ class SidecarBridge:
             self.log.debug("[world-journey/sidecar] %s", text)
 
     def _append_sidecar_log(self, text: str) -> None:
-        try:
-            self.logs_dir.mkdir(parents=True, exist_ok=True)
-            path = self.logs_dir / "sidecar.log"
-            if path.exists() and path.stat().st_size > 5 * 1024 * 1024:
-                path.replace(self.logs_dir / "sidecar.log.1")
-            with path.open("a", encoding="utf-8") as fh:
-                fh.write(text + "\n")
-        except Exception:
-            pass
+        append_sidecar_stderr(self.data_dir, text)
 
     async def _wait_health(self) -> None:
         for _ in range(30):
