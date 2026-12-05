@@ -1,8 +1,8 @@
 """主动事件泵：轮询 sidecar events，按 flush/debounce 发到 AstrBot 会话。
 
 - `flush`：立即发。
-- `debounce`：按 key 合并，等 `debounce_seconds` 后只发最新一条。
-- 顺序：遇到 debounce 就暂停拉取，等它发完再继续，保证 last_seq 不会跨过未发事件。
+- `debounce`：等待 `debounce_seconds` 后逐条发。
+- 顺序：遇到 debounce 就暂停向前消费，等它发完再继续，保证 last_seq 不会跨过未发事件。
 - 崩溃重启可能重复发一条（at-least-once），不丢。
 """
 from __future__ import annotations
@@ -10,9 +10,34 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import time
+from datetime import datetime
 from typing import Any, Callable, Awaitable
 
 from .bridge import SidecarBridge
+
+
+# 匹配同一结构化场景的近邻事件，不把同一天再次到访算成一次。
+SCENE_WINDOW_SECONDS = 180.0
+AUTO_PHOTO_WAIT_SECONDS = 15.0
+AUTO_PHOTO_POLL_SECONDS = 2.0
+SCENE_HISTORY_LIMIT = 32
+
+
+def _scene(event: dict[str, Any]) -> tuple[str, float] | None:
+    key, stamp = event.get("sceneKey"), event.get("sceneTs") or event.get("ts")
+    if not isinstance(key, str) or not key or not isinstance(stamp, str):
+        return None
+    try:
+        dt = datetime.fromisoformat(stamp.replace("Z", "+00:00"))
+        return (key, dt.timestamp()) if dt.tzinfo is not None else None
+    except (ValueError, OverflowError, OSError):
+        return None
+
+
+def _is_automatic_photo(event: dict[str, Any]) -> bool:
+    photo = event.get("photo")
+    return (event.get("type") == "journey.photo" and event.get("photoOrigin") == "automatic"
+            and isinstance(photo, dict) and bool(photo.get("file")))
 
 
 class EventPump:
@@ -22,7 +47,7 @@ class EventPump:
         bridge: SidecarBridge,
         state: dict[str, Any],
         save_state: Callable[[], None],
-        deliver: Callable[[str, str, bytes | None], Awaitable[None]],
+        deliver: Callable[[str, str, bytes | None], Awaitable[bool]],
         log: Any,
         enabled: bool | Callable[[], bool],
         debounce_seconds: int,
@@ -44,6 +69,52 @@ class EventPump:
         self._stop = asyncio.Event()
         self._task: asyncio.Task[None] | None = None
         self._pending: dict[str, tuple[float, dict[str, Any]]] = {}
+
+    def _seen_scene(self, kind: str, target: str, scene: tuple[str, float]) -> bool:
+        key, stamp = scene
+        return any(
+            isinstance(item, dict) and item.get("kind") == kind and item.get("target") == target
+            and item.get("key") == key and isinstance(item.get("ts"), (int, float))
+            and abs(stamp - item["ts"]) <= SCENE_WINDOW_SECONDS
+            for item in self.state.get("delivered_scene_images", [])
+        )
+
+    def _remember_scene(self, kind: str, target: str, scene: tuple[str, float]) -> None:
+        key, stamp = scene
+        history = self.state.get("delivered_scene_images", [])
+        self.state["delivered_scene_images"] = [*history[-(SCENE_HISTORY_LIMIT - 1):], {
+            "kind": kind, "target": target, "key": key, "ts": stamp,
+        }]
+
+    async def _has_automatic_photo(self, event: dict[str, Any], scene: tuple[str, float], *, wait: bool) -> bool:
+        """只窥看游标之后的事件，不消费。在途失败或超时后继续按原概率配图。"""
+        key, stamp = scene
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + (AUTO_PHOTO_WAIT_SECONDS if wait else 0)
+        cursor = int(event.get("seq") or 0)
+        while True:
+            try:
+                data = await asyncio.wait_for(self.bridge.events(cursor, 50), timeout=AUTO_PHOTO_POLL_SECONDS)
+            except Exception:
+                return False
+            if data.get("eventLogId") != self.state.get("event_log_id"):
+                return False
+            for candidate in data.get("events") or []:
+                if not _is_automatic_photo(candidate):
+                    continue
+                related = _scene(candidate)
+                if related and related[0] == key and abs(related[1] - stamp) <= SCENE_WINDOW_SECONDS:
+                    # 确认附件可读，已丢失的照片不能阻止汇报配图。
+                    try:
+                        if await asyncio.wait_for(self.bridge.media(str(candidate["photo"]["file"])),
+                                                  timeout=AUTO_PHOTO_POLL_SECONDS):
+                            return True
+                    except Exception:
+                        continue
+            remaining = deadline - loop.time()
+            if remaining <= 0 or key not in (data.get("automaticPhotoSceneKeys") or []):
+                return False
+            await asyncio.sleep(min(AUTO_PHOTO_POLL_SECONDS, remaining))
 
     def start(self) -> None:
         if self._task is None or self._task.done():
@@ -90,6 +161,7 @@ class EventPump:
         last_seq = int(self.state.get("last_seq", 0) or 0)
         if self.state.get("event_log_id") != current_id or current_id == "":
             # 首次运行或事件日志重建：跳过历史，避免一启动就把旧事件全发一遍。
+            self.state.pop("delivered_scene_images", None)
             self.state["event_log_id"] = current_id
             self.state["last_seq"] = int(health.get("lastSeq", 0) or 0)
             self.save_state()
@@ -97,6 +169,7 @@ class EventPump:
         elif last_seq > int(health.get("lastSeq", 0) or 0):
             # sidecar 事件日志被删/重建，seq 回退；重置避免永久忽略新事件。
             self.state["last_seq"] = int(health.get("lastSeq", 0) or 0)
+            self.state.pop("delivered_scene_images", None)
             self._pending.clear()
             self.save_state()
 
@@ -128,6 +201,7 @@ class EventPump:
         event_log_id = str(data.get("eventLogId") or "")
         if event_log_id and event_log_id != self.state.get("event_log_id"):
             # 事件日志被重建，跳过历史。
+            self.state.pop("delivered_scene_images", None)
             self.state["event_log_id"] = event_log_id
             self.state["last_seq"] = int(data.get("lastSeq", 0) or 0)
             self.save_state()
@@ -158,22 +232,42 @@ class EventPump:
         photo_bytes: bytes | None = None
         photo_note = ""
         photo = event.get("photo")
+        scene = _scene(event)
+        automatic = _is_automatic_photo(event)
+        is_report = event.get("type") != "journey.photo"
+        if automatic and scene and self._seen_scene("report", target, scene):
+            # 只抑制自动照的聊天通知；相册和 sidecar 事件原样保留。
+            self.log.info("[world-journey] 同场景汇报图已送达，跳过自动照片通知（seq=%s）", event.get("seq"))
+            return
+        image_kind = "automatic" if automatic else ""
         if isinstance(photo, dict) and photo.get("file"):
             with contextlib.suppress(Exception):
                 photo_bytes = await self.bridge.media(str(photo["file"]))
-        if photo_bytes is None and self.image_factory is not None:
-            try:
-                photo_bytes, photo_note = await self.image_factory(event)
-            except Exception as exc:
-                photo_note = "（配图没生成，先发文字）"
-                self.log.warning("[world-journey] 汇报配图失败（seq=%s）：%s", event.get("seq"), exc)
+        if photo_bytes is None and self.image_factory is not None and is_report:
+            prefer_auto = scene and (self._seen_scene("automatic", target, scene)
+                                     or await self._has_automatic_photo(event, scene, wait=True))
+            if not prefer_auto:
+                try:
+                    photo_bytes, photo_note = await self.image_factory(event)
+                except Exception as exc:
+                    photo_note = "（配图没生成，先发文字）"
+                    self.log.warning("[world-journey] 汇报配图失败（seq=%s）：%s", event.get("seq"), exc)
+                # 汇报图生成期间自动照可能刚好成功；发送前再择一次。
+                if scene and (photo_bytes or photo_note) and await self._has_automatic_photo(event, scene, wait=False):
+                    photo_bytes, photo_note = None, ""
+                if photo_bytes:
+                    image_kind = "report"
+            else:
+                self.log.info("[world-journey] 同场景已有自动照片，汇报仅发文字（seq=%s）", event.get("seq"))
         # 配图失败时在小尾巴里说清楚为什么没图 —— 静默只发文字，看起来像「她今天不想发图」，
         # 而不是「生图接口出错了」。措辞由 image_factory 决定（自拍/空镜的说法不同）。
         if photo_bytes is None and photo_note:
             text = f"{text}\n{photo_note}"
         for attempt in range(3):
             try:
-                await self.deliver(target, text, photo_bytes)
+                sent_image = await self.deliver(target, text, photo_bytes)
+                if sent_image and photo_bytes and image_kind and scene:
+                    self._remember_scene(image_kind, target, scene)
                 return
             except Exception as exc:
                 if attempt >= 2:

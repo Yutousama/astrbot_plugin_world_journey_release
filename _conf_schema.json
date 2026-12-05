@@ -342,7 +342,7 @@
     "description": "【主动消息】路上事件的合并窗口（秒）",
     "type": "int",
     "default": 60,
-    "hint": "journey.beat/road/photo 在这段时间内只发最新一条。和「旅行·路上消息间隔」是两回事：那管她多久想一句，这里管壳层多久发一条。"
+    "hint": "需要防抖的路上、作息和照片事件按队列逐条等待，不合并不同事件。和「旅行·路上消息间隔」是两回事。"
   },
   "report_image_mode": {
     "description": "【主动消息】汇报配图",
@@ -353,7 +353,7 @@
       "always",
       "probability"
     ],
-    "hint": "always = 每条主动汇报都配一张图；probability = 按概率。配图和 /journey_photo 用同一套场景描述（含画面风格）+ 统一提示词模板。**不必开自拍**：开着「生图必须含自拍」出带她的自拍，关着出她眼前的景（空镜）；失败只发文字。"
+    "hint": "always = 尝试为主动汇报配图；probability = 按概率。短时间内同一场景优先发自动旅行照，汇报照常发文字。开自拍时可出单人照或合照，关着出空镜；配图失败仍发文字。"
   },
   "report_image_probability": {
     "description": "【主动消息】汇报配图概率",

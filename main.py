@@ -40,7 +40,7 @@ from .access import access_allowed
 from .bridge import BridgeError, RAW_DIR, SidecarBridge, UPDATER
 from .config_map import write_engine_config
 from .diary_view import clock_minutes, parse_write_time, plain_text, read_diary_entries
-from .event_pump import EventPump
+from .event_pump import SCENE_HISTORY_LIMIT, EventPump
 from .maintenance import maintain_plugin_storage, seconds_until_maintenance
 from .profile_scope import (
     AccessDecision, ProfileScope, decide_access, event_plugin_allowed,
@@ -1109,31 +1109,29 @@ class WorldJourneyPlugin(Star):
         return provider
 
 
-    async def _deliver(self, target: str, text: str, photo_bytes: bytes | None) -> None:
+    async def _deliver(self, target: str, text: str, photo_bytes: bytes | None) -> bool:
+        """返回是否实际发送了图片；会话拦截不能计作已发。"""
         if not self._owner_ready():
-            return
+            return False
         if not self._target_allowed(target):
-            return
+            return False
         if not await self.session_policy.allows(target):
             self._warn_once(
                 f"deliver-session:{target}",
                 "[world-journey] 目标会话 %s 在 AstrBot 会话规则里禁用了本插件，跳过主动消息。",
                 target,
             )
-            return
-        sent = False
+            return False
         for chunk in self._split_text(text):
             ok = await self.context.send_message(target, MessageChain([Plain(chunk)]))
-            sent = sent or bool(ok)
             if ok is False:
                 raise RuntimeError(f"没有找到匹配的平台/会话：{target}")
+        sent_image = False
         if photo_bytes:
             ok = await self.context.send_message(target, MessageChain([Image.fromBytes(photo_bytes)]))
-            sent = sent or bool(ok)
             if ok is False:
                 raise RuntimeError(f"没有找到匹配的平台/会话：{target}")
-        if not sent and not text and not photo_bytes:
-            return
+            sent_image = bool(ok)
         if text.strip():
             snippet = text.strip()
             if len(snippet) > 1200:
@@ -1144,6 +1142,7 @@ class WorldJourneyPlugin(Star):
                     self._recent_reports.append(snippet)
                 self._recent_reports = self._recent_reports[-limit:]
             self._report_target = target
+        return sent_image
 
     @staticmethod
     def _split_text(text: str, size: int = 1500) -> list[str]:
@@ -2418,6 +2417,8 @@ class WorldJourneyPlugin(Star):
                         "last_umo": str(raw.get("last_umo") or ""),
                         "last_umo_owner": str(raw.get("last_umo_owner") or ""),
                         "event_log_id": str(raw.get("event_log_id") or ""),
+                        "delivered_scene_images": raw["delivered_scene_images"][-SCENE_HISTORY_LIMIT:]
+                        if isinstance(raw.get("delivered_scene_images"), list) else [],
                         "diary_written_date": str(raw.get("diary_written_date") or ""),
                         "diary_notified_date": str(raw.get("diary_notified_date") or ""),
                         "owner_profile": str(raw.get("owner_profile") or ""),

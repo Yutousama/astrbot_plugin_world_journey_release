@@ -4,7 +4,7 @@ import { resolve, join as join11 } from "node:path";
 import { writeFileSync as writeFileSync5 } from "node:fs";
 
 // adapter/bridge.ts
-import { AsyncLocalStorage } from "node:async_hooks";
+import { AsyncLocalStorage as AsyncLocalStorage2 } from "node:async_hooks";
 import { existsSync as existsSync8, readFileSync as readFileSync7 } from "node:fs";
 import { dirname as dirname5, isAbsolute, join as join9 } from "node:path";
 
@@ -562,7 +562,7 @@ var RawHost = class {
     this.onEvent = opts.onEvent ?? null;
     this.log = createLogger(opts.dataDir, { echo: opts.echo ?? true, verbose: opts.verbose ?? false });
   }
-  async pushEvent(event, opts) {
+  async pushEvent(event, opts, sceneMetadata) {
     const blobs = Array.isArray(event.blobs) ? event.blobs : [];
     const refs = [];
     for (const blob of blobs) {
@@ -576,21 +576,26 @@ var RawHost = class {
     }
     const type = typeof event.type === "string" && event.type ? event.type : "journey.unknown";
     const key = typeof event.senderKey === "string" && event.senderKey ? event.senderKey : `${type}-${Date.now().toString(36)}`;
+    const ts = typeof event.ts === "string" ? event.ts : (/* @__PURE__ */ new Date()).toISOString();
     const stored = this.events.append({
       type,
       key,
       text: typeof event.text === "string" ? event.text : "",
       trigger: opts?.trigger === "debounce" ? "debounce" : "flush",
-      ts: typeof event.ts === "string" ? event.ts : (/* @__PURE__ */ new Date()).toISOString(),
+      ts,
+      ...sceneMetadata?.(type, key, ts),
       ...refs[0] ? { photo: refs[0] } : {}
     });
     this.onEvent?.(stored);
     return refs.length ? { blobs: refs.map((r) => ({ handle: r.handle })) } : {};
   }
 };
-function withHostFallback(host) {
+function withHostFallback(host, sceneMetadata) {
   return new Proxy(host, {
     get(target, prop, receiver) {
+      if (prop === "pushEvent" && sceneMetadata) {
+        return (event, opts) => target.pushEvent(event, opts, sceneMetadata);
+      }
       if (prop in target) return Reflect.get(target, prop, receiver);
       if (typeof prop === "symbol") return void 0;
       target.log.warn(`\u4E0A\u6E38\u8C03\u7528\u4E86\u672A\u5B9E\u73B0\u7684 host.${String(prop)}\uFF0C\u5DF2\u7528 no-op \u515C\u5E95\uFF1B\u53EF\u80FD\u9700\u8981\u66F4\u65B0 adapter/host.ts\u3002`);
@@ -598,6 +603,91 @@ function withHostFallback(host) {
     }
   });
 }
+
+// adapter/photo-events.ts
+import { AsyncLocalStorage } from "node:async_hooks";
+function coordinates(args, onRoad) {
+  const [city, , dateKey, spot] = args;
+  const cityId = city?.id;
+  if (typeof cityId !== "string" || !cityId || typeof dateKey !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(dateKey) || typeof spot !== "string") return void 0;
+  return { cityId, dateKey, spot, onRoad: onRoad === true };
+}
+function sameCoordinates(a, b) {
+  return a.cityId === b.cityId && a.dateKey === b.dateKey && a.spot === b.spot && a.onRoad === b.onRoad;
+}
+var PhotoEventTracker = class {
+  reports = new AsyncLocalStorage();
+  outgoing = new AsyncLocalStorage();
+  inFlight = /* @__PURE__ */ new Set();
+  get automaticPhotoSceneKeys() {
+    return [...new Set([...this.inFlight].map(({ sceneKey }) => sceneKey))];
+  }
+  metadata(type, key, ts) {
+    const scope = this.outgoing.getStore();
+    if (scope?.type !== type || scope.key !== void 0 && scope.key !== key) return void 0;
+    return scope.metadata(ts);
+  }
+  observe(world) {
+    const target = world;
+    const wrap = (name, intercept) => {
+      const original = target[name];
+      if (typeof original !== "function") return;
+      target[name] = function(...args) {
+        return intercept(original, this, args);
+      };
+    };
+    const report = (method, type) => {
+      wrap(method, (original, receiver, args) => this.reports.run({ type }, () => original.apply(receiver, args)));
+    };
+    report("advanceBeats", "journey.beat");
+    report("roadBeats", "journey.road");
+    wrap("autoPhotoOfferLine", (original, receiver, args) => {
+      const scope = this.reports.getStore();
+      if (scope && !scope.offer) {
+        const offer = coordinates(args, args[5]);
+        if (offer && offer.onRoad === (scope.type === "journey.road")) scope.offer = offer;
+      }
+      return original.apply(receiver, args);
+    });
+    wrap("push", (original, receiver, args) => {
+      const [type, key] = args;
+      const scope = this.reports.getStore();
+      const offer = scope?.offer;
+      if (!scope || !offer || scope.publication || type !== scope.type || typeof key !== "string") {
+        return original.apply(receiver, args);
+      }
+      if (type === "journey.beat" && !/^beat-\d{4}-\d{2}-\d{2}-activity-\d+(?:\.\d+)?$/.test(key)) {
+        return original.apply(receiver, args);
+      }
+      if (type === "journey.road" && !/^road-.+\|p\d+$/.test(key)) return original.apply(receiver, args);
+      const sceneKey = JSON.stringify([type, key, offer.cityId, offer.dateKey, offer.spot]);
+      const publication = { sceneKey, offer };
+      scope.publication = publication;
+      return this.outgoing.run({
+        type: scope.type,
+        key,
+        metadata: (ts) => {
+          publication.sceneTs ??= ts;
+          return { sceneKey, sceneTs: publication.sceneTs };
+        }
+      }, () => original.apply(receiver, args));
+    });
+    wrap("maybePhoto", async (original, receiver, args) => {
+      const replace = args[5];
+      const photoOrigin = replace === true ? "manual" : "automatic";
+      const context = this.reports.getStore()?.publication;
+      const capture = coordinates(args, args[6]);
+      const match = photoOrigin === "automatic" && context?.sceneTs && capture && sameCoordinates(context.offer, capture) ? { sceneKey: context.sceneKey, sceneTs: context.sceneTs } : void 0;
+      const active = match ? { sceneKey: match.sceneKey } : void 0;
+      if (active) this.inFlight.add(active);
+      try {
+        return await this.outgoing.run({ type: "journey.photo", metadata: () => ({ photoOrigin, ...match }) }, () => original.apply(receiver, args));
+      } finally {
+        if (active) this.inFlight.delete(active);
+      }
+    });
+  }
+};
 
 // adapter/media.ts
 import { createHash } from "node:crypto";
@@ -1884,7 +1974,7 @@ function text2(value) {
 }
 
 // adapter/bridge.ts
-var BRIDGE_VERSION = true ? "1.0.11" : "dev";
+var BRIDGE_VERSION = true ? "1.0.12" : "dev";
 var DEFAULT_BOT_NAME = "AstrBot\u5927\u80A5\u9C7C";
 var PET_NAME_LIMIT = 24;
 var INVISIBLE = /[\u00AD\u200B-\u200F\u2060\uFEFF]/g;
@@ -1926,7 +2016,8 @@ var RawBridge = class {
    */
   botName;
   opts;
-  photoContext = new AsyncLocalStorage();
+  photoContext = new AsyncLocalStorage2();
+  photoEvents = null;
   raw = null;
   world = null;
   cfg = null;
@@ -1981,7 +2072,10 @@ var RawBridge = class {
       nowPlaying: this.opts.nowPlaying ?? (() => readLocalNowPlaying(this.dataDir))
     });
     assertRawWorldShape(this.world);
-    await this.world.start(withHostFallback(this.host));
+    const photoEvents = new PhotoEventTracker();
+    this.photoEvents = photoEvents;
+    photoEvents.observe(this.world);
+    await this.world.start(withHostFallback(this.host, (type, key, ts) => photoEvents.metadata(type, key, ts)));
     const ui = this.world.webUi();
     assertWebUiShape(ui);
     assertToolNames(this.world.tools());
@@ -1993,6 +2087,7 @@ var RawBridge = class {
     this.uninstallSelfie = null;
     this.proxyFetch = globalThis.fetch;
     const world = this.world;
+    this.photoEvents = null;
     this.world = null;
     this.raw = null;
     this.cfg = null;
@@ -2023,6 +2118,9 @@ var RawBridge = class {
   }
   get eventLogId() {
     return this.events.eventLogId;
+  }
+  get automaticPhotoSceneKeys() {
+    return this.photoEvents?.automaticPhotoSceneKeys ?? [];
   }
   /** 文件 mtime 变了就合并进活配置；返回是否变了。 */
   reloadConfig() {
@@ -2813,6 +2911,7 @@ async function handle(req, res, opts) {
     const cursor = Number.isFinite(after) ? after : 0;
     json(res, 200, {
       events: opts.bridge.events.after(cursor, limit),
+      automaticPhotoSceneKeys: opts.bridge.automaticPhotoSceneKeys,
       lastSeq: opts.bridge.lastSeq,
       eventLogId: opts.bridge.eventLogId
     });
