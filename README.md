@@ -6,7 +6,7 @@
 - 开发仓库：<https://github.com/Yutousama/astrbot_plugin_world_journey>
 - 插件作者：**yutou**
 - 版本：**v1.0.11**
-- 随包上游引擎：**`coopani-world-journey` 1.12.18**（实际版本以 `/journey_debug` 为准）
+- 随包上游引擎：**`coopani-world-journey` 2.15.8**（实际版本以 `/journey_debug` 为准）
 
 旅行引擎来自上游 [`coopani-world-journey`](https://www.npmjs.com/package/coopani-world-journey)
 （原作者 Mr.Q，MIT），本插件只负责 AstrBot 接入；上游源码可在插件内从 npm 更新
@@ -305,7 +305,7 @@ sidecar 也只有一个，所以**一个 AstrBot 进程只跑一个旅行，只�
 
 ## 工具
 
-旅行工具由引擎自动注册给 LLM，模型按对话自己调用（当前随包版本提供 25 个，
+旅行工具由引擎自动注册给 LLM，模型按对话自己调用（当前随包版本默认提供 23 个，
 以 `/journey_debug` 实际显示为准；上游更新后工具会自动增减）：
 
 - `journey_now` / `journey_stats` / `journey_draw_to` / `journey_return_home`
@@ -313,7 +313,7 @@ sidecar 也只有一个，所以**一个 AstrBot 进程只跑一个旅行，只�
 - `journey_photo`：题材（晚饭/街景/星空/节日/特写……）、`view`（地面/天空）、
   `focus`「怎么拍」、`describe`「画面里有什么」（随上游版本而定）。云端生图还可传完整 `prompt`（≤300 字）及 `cast`：`auto`（默认）、`solo`（单人）、`scene`（空镜）
 - `journey_go_to` / `journey_lodging` / `journey_taste` / `journey_pet`
-- `journey_monthly` / `journey_yearly`（月报、年报）
+- 月报、年报已合并到 `journey_stats`（`scope: monthly | yearly`）。
 - `journey_invite` / `journey_accept`（碰面联机：发邀约、接邀约）
 - `journey_rent_car`（城里租车）、`journey_rest`（歇下来）、`journey_plan_change`（换掉今天没逛的那格）、
   `journey_hotel_night` / `journey_spot_ride`（住处夜间活动 / 景区代步）、`journey_set_slot`（改今天某一格）、
