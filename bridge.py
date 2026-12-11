@@ -2,9 +2,7 @@
 
 这一层是 Python 侧唯一碰 AstrBot 之外进程的地方：
 - 找 Node（>=22.7），spawn `engine/sidecar.mjs serve`
-- 探测这个 Node 能不能跑上游 TS：Node 22.7–25 用 `--experimental-transform-types`；
-  Node 26 起这个 flag 被移除（`process.features.typescript` 也没有 `transform` 取值了），
-  改用插件内置的 `engine/amaro` 转换器（`--import` 一个 SWC/WASM loader）
+- 通过插件内置的 tsx/esbuild 转换上游 TypeScript，启动和更新预检使用同一入口
 - 读 stdout 的 `{"event":"listening","port":N}`，带 token 调 API
 - 心跳、看门狗、退出清理
 """
@@ -32,9 +30,7 @@ SIDECAR = PLUGIN_DIR / "engine" / "sidecar.mjs"
 UPDATER = PLUGIN_DIR / "engine" / "update.mjs"
 RAW_DIR = PLUGIN_DIR / "raw"
 PROMPT_FILE = RAW_DIR / "ENV_PROMPT.md"
-# Node 26 起没有内置 TS 转换能力，用 amaro（Node 官方 SWC/WASM 包）补齐；
-# 这个 loader 只做「import .ts 时现场转换」，raw/ 仍是磁盘上的 TS，热更新不受影响。
-AMARO_HOOK = PLUGIN_DIR / "engine" / "amaro" / "register-transform.mjs"
+TSX_HOOK = PLUGIN_DIR / "engine" / "register-tsx.mjs"
 
 
 class BridgeError(RuntimeError):
@@ -68,8 +64,6 @@ class SidecarBridge:
         self._stopping = False
         self._restarts = 0
         self._stderr_tail: list[str] = []
-        # 跑上游 TS 的方式：'native'（Node 自带 flag）或 'amaro'（插件内置转换器）。
-        self._ts_mode: str | None = None
 
     @property
     def ready(self) -> bool:
@@ -98,8 +92,9 @@ class SidecarBridge:
             self.engine_dir.mkdir(parents=True, exist_ok=True)
             self.logs_dir.mkdir(parents=True, exist_ok=True)
             self._listening.clear()
+            self._stderr_tail.clear()
             self.token = os.urandom(24).hex()
-            env = dict(os.environ)
+            env = {key: value for key, value in os.environ.items() if key.upper() != "NODE_OPTIONS"}
             env["JOURNEY_SIDECAR_TOKEN"] = self.token
             env["JOURNEY_RAW_DIR"] = str(RAW_DIR)
             env["JOURNEY_COLLAGE_PYTHON"] = sys.executable
@@ -127,7 +122,7 @@ class SidecarBridge:
             flags = 0
             if os.name == "nt":
                 flags = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
-            self.log.info("[world-journey] 启动 sidecar：%s", " ".join(args[:4]))
+            self.log.info("[world-journey] 启动 sidecar：%s", " ".join(args[:6]))
             self.process = await asyncio.create_subprocess_exec(
                 *args,
                 cwd=str(PLUGIN_DIR),
@@ -139,17 +134,27 @@ class SidecarBridge:
             )
             self._stdout_task = asyncio.create_task(self._watch_stdout())
             self._stderr_task = asyncio.create_task(self._watch_stderr())
+            proc = self.process
+            listening = asyncio.create_task(self._listening.wait())
+            exited = asyncio.create_task(proc.wait())
             try:
-                await asyncio.wait_for(self._listening.wait(), timeout=25)
-            except asyncio.TimeoutError as exc:
+                await asyncio.wait((listening, exited), timeout=25, return_when=asyncio.FIRST_COMPLETED)
+                if proc.returncode is not None:
+                    if self._stderr_task is not None:
+                        with contextlib.suppress(asyncio.TimeoutError):
+                            await asyncio.wait_for(self._stderr_task, timeout=0.5)
+                    fatal = next((line for line in reversed(self._stderr_tail) if line.startswith("[fatal]")), "")
+                    detail = (fatal or "\n".join(self._stderr_tail[:8]) or "没有 stderr")[:1000]
+                    raise BridgeError(f"sidecar 启动即退出（{proc.returncode}）：{detail}")
+                if not self._listening.is_set():
+                    raise BridgeError(f"sidecar 启动超时（25s），日志见 {self.logs_dir / 'sidecar.log'}")
+            except (Exception, asyncio.CancelledError):
                 await self.stop()
-                raise BridgeError(
-                    "sidecar 启动超时（25s）。Node 是否可用？日志见 "
-                    f"{self.logs_dir / 'sidecar.log'}"
-                ) from exc
-            if self.process is None or self.process.returncode is not None:
-                await self.stop()
-                raise BridgeError(f"sidecar 启动即退出：{self.diagnostics or '没有 stderr'}")
+                raise
+            finally:
+                listening.cancel()
+                exited.cancel()
+                await asyncio.gather(listening, exited, return_exceptions=True)
             self.base_url = f"http://127.0.0.1:{self.port}"
             self.session = aiohttp.ClientSession(
                 timeout=aiohttp.ClientTimeout(total=float(self.config.get("request_timeout", 10) or 10)),
@@ -217,57 +222,43 @@ class SidecarBridge:
         major, minor = int(match.group(1)), int(match.group(2))
         if major < 22 or (major == 22 and minor < 7):
             raise BridgeError(
-                f"需要 Node 22.7+（上游源码是 TypeScript，运行时要用 Node 的 TS 支持），当前：{text}；"
+                f"需要 Node 22.7+，当前：{text}；"
                 "可在插件配置里指定 node_path"
             )
-        # 版本号只决定下限；能不能转换 TS 要实测（Node 26 起移除了 transform 能力）。
-        self._ts_mode = await self._detect_ts_mode(path, text)
-
-    async def _detect_ts_mode(self, path: str, version: str) -> str:
-        """返回 'native' 或 'amaro'；都不行就抛 BridgeError 并给出可执行的下一步。"""
-        if await self._probe_transform_types(path):
-            return "native"
-        if AMARO_HOOK.exists():
-            self.log.info(
-                "[world-journey] Node %s 没有内置 TypeScript 转换（Node 26 起移除了 "
-                "--experimental-transform-types），改用插件内置转换器 engine/amaro。",
-                version,
-            )
-            return "amaro"
-        raise BridgeError(
-            f"Node {version} 不能转换 TypeScript：Node 22.7–25.x 有 --experimental-transform-types，"
-            f"26 起被移除；而本插件又缺少内置转换器 {AMARO_HOOK}。"
-            "请装 Node 22.7–25.x（推荐 24 LTS），或把插件更新到 v1.0.3+（会带 engine/amaro）。"
-        )
-
-    async def _probe_transform_types(self, path: str) -> bool:
-        """真跑一次探针：老 Node 会回 transform，26+ 直接 `bad option` 非 0 退出。"""
-        try:
-            proc = await asyncio.create_subprocess_exec(
-                path,
-                "--no-warnings",
-                "--experimental-transform-types",
-                "-p",
-                "process.features.typescript",
-                stdin=asyncio.subprocess.DEVNULL,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) if os.name == "nt" else 0,
-            )
-            out, _err = await asyncio.wait_for(proc.communicate(), timeout=10)
-        except Exception:
-            return False
-        return proc.returncode == 0 and (out or b"").decode("utf-8", "replace").strip() == "transform"
 
     def _ts_flags(self) -> list[str]:
-        """启动 sidecar 前拼 TS 相关参数；amaro 需要 --enable-source-maps 才有准的行号。
+        if not TSX_HOOK.is_file():
+            raise BridgeError(f"缺少随包 TypeScript 加载器：{TSX_HOOK}；请重新安装完整插件")
+        return ["--enable-source-maps", "--import", TSX_HOOK.as_uri()]
 
-        `--import` 收的是模块地址：Windows 上直接给 `D:\\...` 会被当成 scheme `d:` 拒绝，
-        所以这里传 `file://` URI。
-        """
-        if self._ts_mode == "amaro":
-            return ["--enable-source-maps", "--import", AMARO_HOOK.as_uri()]
-        return ["--experimental-transform-types"]
+    async def preflight_upstream(self, node: str, stage: Path) -> None:
+        # 与 serve 使用同一入口和转换器。仅加载模块，不启动 World。
+        env = {key: value for key, value in os.environ.items() if key.upper() in {
+            "PATH", "SYSTEMROOT", "WINDIR", "TEMP", "TMP", "TMPDIR", "HOME", "USERPROFILE",
+            "LOCALAPPDATA", "APPDATA", "USERNAME", "USER",
+        }}
+        env["JOURNEY_RAW_DIR"] = str(stage)
+        proc = await asyncio.create_subprocess_exec(
+            node, "--no-warnings", *self._ts_flags(), str(SIDECAR), "preflight",
+            cwd=str(PLUGIN_DIR), env=env,
+            stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) if os.name == "nt" else 0,
+        )
+        try:
+            out, err = await asyncio.wait_for(proc.communicate(), timeout=25)
+        except (asyncio.TimeoutError, asyncio.CancelledError) as exc:
+            with contextlib.suppress(ProcessLookupError):
+                proc.kill()
+            with contextlib.suppress(asyncio.TimeoutError):
+                await asyncio.wait_for(proc.communicate(), timeout=3)
+            if isinstance(exc, asyncio.CancelledError):
+                raise
+            raise BridgeError("上游加载预检超时（25s）") from None
+        if proc.returncode or b'{"event":"upstream-preflight-ok"}' not in out.splitlines():
+            text = err.decode("utf-8", "replace").strip()
+            fatal = next((line for line in reversed(text.splitlines()) if line.startswith("[fatal]")), "")
+            raise BridgeError(fatal or text[:800] or f"预检未确认加载成功（退出码 {proc.returncode}）")
 
     async def _node_path(self) -> str:
         raw = str(self.config.get("node_path") or "").strip()

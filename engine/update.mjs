@@ -5,6 +5,7 @@ import {
   cpSync,
   existsSync,
   mkdirSync,
+  mkdtempSync,
   readFileSync,
   renameSync,
   rmSync,
@@ -60,25 +61,29 @@ async function main() {
     print({ ok: true, upToDate: true, version: resolvedVersion, target, oldVersion });
     return;
   }
-  const workRoot = join(parent, `.${base}.update-${resolvedVersion}`);
-  const tarballPath = join(workRoot, `${pkg}-${resolvedVersion}.tgz`);
+  const workRoot = mkdtempSync(join(parent, `.${base}.update-`));
+  const tarballPath = join(workRoot, "upstream.tgz");
   const extractDir = join(workRoot, "extract");
   const stageDir = join(workRoot, "package");
-  rmSync(workRoot, { recursive: true, force: true });
-  mkdirSync(extractDir, { recursive: true });
-  const tarball = Buffer.from(await fetchBytes(dist.tarball));
-  verifyIntegrity(tarball, dist);
-  writeFileSync(tarballPath, tarball);
-  const extracted = spawnSync("tar", ["-xzf", tarballPath, "-C", extractDir], {
-    encoding: "utf8"
-  });
-  if (extracted.status !== 0) {
-    throw new UpdateError(`\u89E3\u538B\u5931\u8D25\uFF08\u9700\u8981\u7CFB\u7EDF tar\uFF09\uFF1A${String(extracted.stderr || extracted.stdout || "").trim().slice(0, 300)}`);
+  try {
+    mkdirSync(extractDir, { recursive: true });
+    const tarball = Buffer.from(await fetchBytes(dist.tarball));
+    verifyIntegrity(tarball, dist);
+    writeFileSync(tarballPath, tarball);
+    const extracted = spawnSync("tar", ["-xzf", tarballPath, "-C", extractDir], {
+      encoding: "utf8"
+    });
+    if (extracted.status !== 0) {
+      throw new UpdateError(`\u89E3\u538B\u5931\u8D25\uFF08\u9700\u8981\u7CFB\u7EDF tar\uFF09\uFF1A${String(extracted.stderr || extracted.stdout || "").trim().slice(0, 300)}`);
+    }
+    const packageRoot = join(extractDir, "package");
+    if (!existsSync(packageRoot)) throw new UpdateError("npm \u5305\u91CC\u6CA1\u6709 package/ \u76EE\u5F55");
+    cpSync(packageRoot, stageDir, { recursive: true });
+    validateStage(stageDir);
+  } catch (error) {
+    rmSync(workRoot, { recursive: true, force: true });
+    throw error;
   }
-  const packageRoot = join(extractDir, "package");
-  if (!existsSync(packageRoot)) throw new UpdateError("npm \u5305\u91CC\u6CA1\u6709 package/ \u76EE\u5F55");
-  cpSync(packageRoot, stageDir, { recursive: true });
-  validateStage(stageDir);
   let backup = null;
   let installed = false;
   if (values.install) {

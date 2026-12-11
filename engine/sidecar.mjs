@@ -3079,6 +3079,12 @@ async function main() {
     ...typeof values["bot-name"] === "string" ? { botName: values["bot-name"] } : {}
   };
   switch (cmd) {
+    case "preflight": {
+      disableNetwork();
+      await loadRaw();
+      console.log(JSON.stringify({ event: "upstream-preflight-ok" }));
+      return;
+    }
     case "serve":
       await cmdServe(common, values);
       return;
@@ -3214,6 +3220,7 @@ function printHelp() {
     "\u547D\u4EE4\uFF1A",
     "  serve   \u542F\u52A8\u56DE\u73AF HTTP sidecar\uFF08Python \u63D2\u4EF6\u7528\uFF09",
     "  status  \u6253\u5370\u5979\u6B64\u523B\u4E0E\u5FEB\u7167 JSON",
+    "  preflight  \u52A0\u8F7D\u5019\u9009\u4E0A\u6E38\u6A21\u5757\u5E76\u68C0\u67E5\u5FC5\u8981\u5BFC\u51FA",
     "  prompt  \u6E32\u67D3 ENV_PROMPT.md \u5230\u6587\u4EF6",
     "  sim     \u865A\u62DF\u65F6\u949F\u6A21\u62DF\uFF08\u9ED8\u8BA4 7 \u5929\u300124x\u3001seed 1\uFF09",
     "  check   \u6253\u5370\u4E0A\u6E38\u7248\u672C",

@@ -131,6 +131,7 @@ class WorldJourneyPlugin(Star):
         self.pump: EventPump | None = None
         self._tools: list[FunctionTool] = []
         self._ready_lock = asyncio.Lock()
+        self._upstream_update_lock = asyncio.Lock()
         self._photo_task: asyncio.Task[None] | None = None
         self._diary_task: asyncio.Task[None] | None = None
         self._storage_task: asyncio.Task[None] | None = None
@@ -1939,7 +1940,7 @@ class WorldJourneyPlugin(Star):
             return
         version = self._command_arg(event) or "latest"
         yield event.plain_result(
-            f"正在从 npm 更新上游源码（{version}）；会短暂停掉 sidecar，完成后自动恢复。"
+            f"正在从 npm 更新上游源码（{version}）。预检通过后会短暂重启 sidecar。"
         )
         try:
             result = await self._update_upstream(version)
@@ -2005,6 +2006,10 @@ class WorldJourneyPlugin(Star):
 
     # ---------------- 上游更新 ----------------
     async def _update_upstream(self, version: str) -> dict[str, Any]:
+        async with self._upstream_update_lock:
+            return await self._update_upstream_locked(version)
+
+    async def _update_upstream_locked(self, version: str) -> dict[str, Any]:
         node = await self.bridge.node_executable()
         updater = str(UPDATER)
         if not Path(updater).exists():
@@ -2045,13 +2050,26 @@ class WorldJourneyPlugin(Star):
             raise BridgeError(str(data.get("error") or stderr[-500:] or "更新器失败"))
         if data.get("upToDate"):
             return data
-        old_version = data.get("oldVersion") or "none"
-        stage = Path(str(data.get("stage") or ""))
-        if not stage.exists():
-            raise BridgeError(f"更新器没有留下 staging：{stage}")
+        stage = Path(str(data.get("stage") or "")).resolve()
         workdir = stage.parent
-        backup = self.plugin_dir / f".raw.bak-{old_version}"
+        if (stage.name != "package" or not stage.is_dir()
+                or workdir.parent != RAW_DIR.parent.resolve()
+                or not workdir.name.startswith(".raw.update-")):
+            raise BridgeError("更新器没有留下有效的 staging 目录")
+        try:
+            try:
+                await self.bridge.preflight_upstream(node, stage)
+            except Exception as exc:
+                raise BridgeError(f"上游加载预检失败，当前引擎未切换：{exc}") from exc
+            backup = RAW_DIR.parent / workdir.name.replace(".raw.update-", ".raw.bak-", 1)
+            async with self._ready_lock:
+                await self._activate_upstream(stage, backup)
+        finally:
+            with contextlib.suppress(Exception):
+                _force_rmtree(workdir)
+        return data
 
+    async def _activate_upstream(self, stage: Path, backup: Path) -> None:
         # 先停泵/停 sidecar，再换源码；失败则回滚并恢复旧引擎。
         await self._cancel_photo_task()
         if self.pump is not None:
@@ -2059,26 +2077,23 @@ class WorldJourneyPlugin(Star):
             self.pump = None
         await self.bridge.stop()
         self._unregister_tools()
-        if backup.exists():
-            _force_rmtree(backup)
+        installed = False
         try:
             if RAW_DIR.exists():
                 RAW_DIR.rename(backup)
             stage.rename(RAW_DIR)
-        except Exception:
-            if backup.exists() and not RAW_DIR.exists():
-                backup.rename(RAW_DIR)
-            raise
-        try:
+            installed = True
             await self.bridge.start()
             await self._register_tools()
             self._start_pump()
             # 记下这次真正装上的上游版本，供以后判断「插件重装有没有把 raw 换回旧版」。
             self._check_upstream_versions()
-        except Exception as exc:
+        except (Exception, asyncio.CancelledError) as exc:
             with contextlib.suppress(Exception):
                 await self.bridge.stop()
-            _force_rmtree(RAW_DIR)
+            self._unregister_tools()
+            if installed:
+                _force_rmtree(RAW_DIR)
             if backup.exists():
                 backup.rename(RAW_DIR)
             try:
@@ -2089,12 +2104,11 @@ class WorldJourneyPlugin(Star):
                 raise BridgeError(
                     f"新上游启动失败（{exc}），回滚后仍失败：{restore_exc}"
                 ) from exc
+            if isinstance(exc, asyncio.CancelledError):
+                raise
             raise BridgeError(f"新上游启动失败，已回滚：{exc}") from exc
         with contextlib.suppress(Exception):
             _force_rmtree(backup)
-        with contextlib.suppress(Exception):
-            _force_rmtree(workdir)
-        return data
 
     # ---------------- 重置旅行 ----------------
     async def _reset_journey(self) -> None:

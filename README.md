@@ -23,7 +23,7 @@
 
 ## 安装
 
-1. 需要 AstrBot **4.16+** 和 Node.js **22.7+**（推荐 24 LTS；Node 26+ 同样支持）。
+1. 需要 AstrBot **4.16+** 和 Node.js **22.7+**（推荐 24 LTS）。插件内置 tsx/esbuild，覆盖 Windows、Linux、macOS 的 x64 和 arm64，无需全局安装 tsx。
 2. AstrBot WebUI → 插件 → 从 GitHub 安装，填：
 
    ```text
@@ -68,7 +68,7 @@
 | `/journey_sync` `/jy sync` | 把她的钟拉回真实时间 |
 | `/journey_debug` `/jy debug` | 诊断：上游版本、sidecar、她在池子里的名字、数据目录、当前生图形状与提示词来源 |
 | `/journey_reset confirm` `/jy reset confirm` | 重置旅行：清空行程、事件、照片、日记和旅行记忆（管理员） |
-| `/journey_update [latest\|0.5.25]` `/jy update …` | 从 npm 更新上游源码（管理员；失败自动回滚；更新日志由【上游更新】成功时附上更新日志 (`update_show_changelog`) 控制，默认不输出） |
+| `/journey_update [latest\|0.5.25]` `/jy update …` | 从 npm 更新上游源码（管理员；预检通过后才切换，切换失败自动回滚；更新日志由【上游更新】成功时附上更新日志 (`update_show_changelog`) 控制，默认不输出） |
 
 `/jy` 是通用简写：`/jy` 单独使用等同 `/journey`，`/jy <子命令> [参数]` 等同对应的
 `/journey_<子命令>`（diary / note / stats / draw / depart / yes / no / back / photo / eat / signpost / mates / sync / debug / reset / update），
@@ -603,7 +603,7 @@ sidecar 也只有一个，所以**一个 AstrBot 进程只跑一个旅行，只�
 - **拍照报 `Server disconnected`**：sidecar 在拍照途中被重载/重启（改配置、更新插件都会触发）。等几秒重试。
 - **背景和人物没有按各自画风出图**：跑 `/journey_debug` 核对两个画风，并查看生图提示词。两者都正确时，可能是模型未遵循区域指令，可尝试更换【生图】模型名 (`image_model`)。
 - **拍照很慢**：`/journey_photo` 立刻返回「开始拍了」，出图后自动发；失败也会主动回原因。
-- **更新失败**：看回复里的原因；插件会自动回滚旧源码。确认可访问 npm、Node 22.7+。
+- **更新失败**：查看回复里的具体原因。加载预检失败时旧引擎继续运行，切换失败时尝试恢复旧引擎。
 
 ## 许可
 
