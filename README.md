@@ -23,7 +23,7 @@
 
 ## 安装
 
-1. 需要 AstrBot **4.16+** 和 Node.js **22.7+**（推荐 24 LTS）。插件内置 tsx/esbuild，覆盖 Windows、Linux、macOS 的 x64 和 arm64，无需全局安装 tsx。
+1. 需要 AstrBot **4.16+** 和 Node.js **22.7+**（推荐 24 LTS）。插件自带 TypeScript 加载与控制逻辑：未下载完整转译器时用 Node 内置转换或随包 amaro 兜底，**无需全局安装 tsx**；遇到新版上游需要时再执行 `/journey_update_tsx` 按需下载当前平台那一份。
 2. AstrBot WebUI → 插件 → 从 GitHub 安装，填：
 
    ```text
@@ -68,7 +68,8 @@
 | `/journey_sync` `/jy sync` | 把她的钟拉回真实时间 |
 | `/journey_debug` `/jy debug` | 诊断：上游版本、sidecar、她在池子里的名字、数据目录、当前生图形状与提示词来源 |
 | `/journey_reset confirm` `/jy reset confirm` | 重置旅行：清空行程、事件、照片、日记和旅行记忆（管理员） |
-| `/journey_update [latest\|0.5.25]` `/jy update …` | 从 npm 更新上游源码（管理员；预检通过后才切换，切换失败自动回滚；更新日志由【上游更新】成功时附上更新日志 (`update_show_changelog`) 控制，默认不输出） |
+| `/journey_update [latest\|0.5.25]` `/jy update …` | 从 npm 更新上游源码（**始终仅管理员**；预检通过后才切换，切换失败自动回滚；更新日志由【上游更新】成功时附上更新日志 (`update_show_changelog`) 控制，默认不输出） |
+| `/journey_update_tsx [status]` `/jy update_tsx …` | 按需下载当前平台的完整 TypeScript 转译器（**始终仅管理员**）。只在更新报错提示时使用：不执行就不会下载任何二进制 |
 
 `/jy` 是通用简写：`/jy` 单独使用等同 `/journey`，`/jy <子命令> [参数]` 等同对应的
 `/journey_<子命令>`（diary / note / stats / draw / depart / yes / no / back / photo / eat / signpost / mates / sync / debug / reset / update），
@@ -130,8 +131,10 @@ sidecar 也只有一个，所以**一个 AstrBot 进程只跑一个旅行，只�
   会话 ID；本插件按**原始会话**解析配置文件，避免隔离后的 ID 落到别的配置文件。此时建议用
   【基本】手动指定归属的 AstrBot 配置文件 (`bound_profile`) 明确固定归属，不要只靠
   `event_target` 反推（WebUI 的会话选择器可能存的是隔离后的会话 ID）。
-- `admin_only_controls` 同时作用于命令和对应模型工具（去某地、回来、接邀约、拍照、点名去吃、留路标）；
-  非管理员在聊天里看不到这些工具，直接调用也会被拒绝。
+- `admin_only_controls` 同时作用于命令和对应模型工具（去某地、回来、接/发邀约、拍照、点名去吃、租车、换房、
+  改行程、留路标等会改行程或花钱的动作）；非管理员在聊天里看不到这些工具，直接调用也会被拒绝。
+- **不受该开关影响**：`/journey_update`、`/journey_update_tsx`、`/journey_reset`、`/journey_debug` 始终只限管理员
+  （它们会替换代码、下载二进制或输出本机路径）。
 
 ## 重置旅行
 
@@ -144,6 +147,10 @@ sidecar 也只有一个，所以**一个 AstrBot 进程只跑一个旅行，只�
 会保留：插件配置（出发地、时间倍速、密钥、自拍参考图等）、最近会话。
 
 重置只有管理员能执行，且必须带 `confirm`；【权限】允许重置旅行数据 (`allow_reset`) 关掉可完全禁用。
+
+外置日记目录（`memory_dir`）第一次被插件使用时会写入标记文件 `.world-journey-managed.json`；
+重置只会清理**带标记**目录里根层与 `_bak` 下符合日记/旅行记忆命名的文件，不递归整个目录、不跟随符号链接。
+没有标记的目录（例如你填了一个共用同步盘）会被保留并在回复里说明。
 
 ## 生图与自拍
 
@@ -335,6 +342,30 @@ sidecar 也只有一个，所以**一个 AstrBot 进程只跑一个旅行，只�
 新版本起不来会**自动回滚**。默认源是 [`coopani-world-journey`](https://www.npmjs.com/package/coopani-world-journey)，
 可用【上游更新】npm 包名 (`upstream_package`)、npm registry (`upstream_registry`) 换源。
 
+`/journey_update` **始终只有管理员能执行**，不受【权限】出发/点头/拍照/同步仅管理员 (`admin_only_controls`) 影响。
+
+### 需要完整转译器时
+
+插件按可用性选三档 TypeScript 加载器，**缺哪一档都只是能力差异，不会联网自动下载**：
+
+| 加载器 | 什么时候用 | 能加载什么 |
+|---|---|---|
+| 完整转译器（tsx/esbuild） | 已执行过 `/journey_update_tsx` | 全部上游版本 |
+| Node 内置转换 | Node 22.7–25、未下载完整转译器 | 大多数上游版本 |
+| 随包 amaro | Node 26+、未下载完整转译器 | 大多数上游版本 |
+
+新版上游如果用了旧加载器不支持的语法（例如重复命名导入），`/journey_update` 的预检会失败并保持旧引擎运行，
+回复里会提示：
+
+```text
+/journey_update_tsx            # 下载当前平台那一份（仅管理员，约 5 MB）
+/journey_update_tsx status     # 看当前用的加载器和已下载情况
+```
+
+该命令只下载**当前平台**的一个 esbuild 二进制，校验 npm `sha512` 与官方 `sha256` 后落到
+`plugin_data/.../runtime/tsx/`，随后重启 sidecar；失败会保留原加载器。插件启动、预检、重载都不会自行下载。
+升级插件不会删除已下载的转译器。
+
 - 【上游更新】允许从 npm 更新上游源码 (`allow_upstream_update`) **默认关闭**，要用时才打开（理由见「安全说明」）。
 - 【上游更新】成功时附上更新日志 (`update_show_changelog`) 默认关闭；打开后成功时附上「旧版 → 新版」的更新日志段落。
 - 运行时更新只换上游源码；插件本身仍随插件版本更新。
@@ -489,16 +520,16 @@ sidecar 也只有一个，所以**一个 AstrBot 进程只跑一个旅行，只�
 | 【主动消息】路上事件的合并窗口 (`debounce_seconds`) | 60 | 秒；壳层发送频率，和路上消息间隔 (`beat_gap`) 是两回事 |
 | 【主动消息】汇报配图 (`report_image_mode`) | `off` | `off` / `always` / `probability`；不必开自拍（开启时按同行状态出单人或合照，关闭时出空镜） |
 | 【主动消息】汇报配图概率 (`report_image_probability`) | 0.3 | 生成概率 |
-| 【权限】出发/点头/拍照/同步仅管理员 (`admin_only_controls`) | 开 | 这些命令和对应模型工具（去某地/回来/接邀约/拍照/去吃/留路标）仅管理员可用 |
+| 【权限】出发/点头/拍照/同步仅管理员 (`admin_only_controls`) | 开 | 这些命令和对应模型工具（去某地/回来/接发邀约/拍照/去吃/租车/换房/改行程/留路标）仅管理员可用；更新、下载转译器、重置、诊断始终仅管理员 |
 | 【权限】允许重置旅行数据 (`allow_reset`) | 开 | 允许 `/journey_reset`（始终仅管理员） |
-| 【上游更新】允许从 npm 更新上游源码 (`allow_upstream_update`) | 关 | 允许 `/journey_update`（见「安全说明」） |
+| 【上游更新】允许从 npm 更新上游源码 (`allow_upstream_update`) | 关 | 允许 `/journey_update`（始终仅管理员，见「安全说明」） |
 | 【上游更新】npm 包名 (`upstream_package`) | `coopani-world-journey` | 上游 npm 包名 |
 | 【上游更新】npm registry (`upstream_registry`) | `https://registry.npmjs.org` | npm registry |
 | 【上游更新】成功时附上更新日志 (`update_show_changelog`) | 关 | `/journey_update` 成功时是否附上上游更新日志 |
-| 【自拍】生图必须含自拍 (`selfie_enabled`) | 关 | 所有照片必须是自拍 |
+| 【自拍】生图必须含自拍 (`selfie_enabled`) | 关 | 云端拍照和汇报配图：关闭时拍空镜；开启时独行拍单人，有在场同行者时拍合照（明确要求单人、空镜或天空时除外） |
 | 【自拍】参考图 (`selfie_reference`) | 空 | WebUI 上传；超过上限自动压一份再发，原图不动（默认 `600KB/1024`，万相·Qwen-Image 那档 `32KB/512`） |
-| 【自拍】伙伴参考图集 (`partner_reference`) | 空 | 可上传多张；开启自拍且有实际同行者时使用，同一段同行固定选一张 |
-| 【自拍】伙伴参考图本地拼图 (`partner_reference_collage`) | 开 | 上下合成本地单图；关闭后在支持的接口形状上发送两张原参考图 |
+| 【自拍】同行者参考图集 (`partner_reference`) | 空 | 可上传多张；按同行记录从图集中伪随机抽选，同一段同行固定使用一张 |
+| 【自拍】双人参考图合成拼图 (`partner_reference_collage`) | 开 | 在本地上下合成一张参考图；关闭后在支持双图的接口上分别发送两张参考图 |
 | 【自拍】参考图自动压缩 (`selfie_reference_shrink`) | 开 | 关掉就原样发送（图太大时有的服务会 502、丢弃参考图，或回 `Cannot determine file type`） |
 | 【自拍】参考图路径 (`selfie_reference_path`) | 空 | 不上传文件时可填绝对路径或 URL，追加在上传文件之后 |
 | 【自拍】主体称呼 (`selfie_subject`) | `她本人` | 提示词里的 `{subject}` |
@@ -522,6 +553,10 @@ sidecar 也只有一个，所以**一个 AstrBot 进程只跑一个旅行，只�
 - **运行时代码替换默认关闭**：`/journey_update` 会从 npm 下载上游源码包并整体替换，
   虽有 sha512 校验、失败自动回滚、仅管理员可触发，但它等于允许「运行时换代码」，所以
   【上游更新】允许从 npm 更新上游源码 (`allow_upstream_update`) 默认是**关**。确认信任上游 npm 包后再打开。
+  该命令**始终仅管理员**，不会因为关掉 `admin_only_controls` 而放开。
+- **不静默下载**：插件启动、重载、上游预检都不会下载任何二进制。完整转译器只在管理员执行
+  `/journey_update_tsx` 时下载**当前平台**的一份，且校验 npm `sha512` 与官方 `sha256`；
+  离线模式 (`offline`) 下该命令会直接拒绝。
 - **网络边界**：引擎进程只监听 `127.0.0.1`；对外请求只有这几类——高德 / Open-Meteo / Nominatim
   （天气、酒店、餐厅查询）、你自己配置的生图接口、碰面服务器地址 (`meet_url`)（**留空就一条都不发**）、
   以及上游自带的 npm 版本检查（只查有没有新版，不下载不更新，失败静默）。
@@ -538,6 +573,7 @@ sidecar 也只有一个，所以**一个 AstrBot 进程只跑一个旅行，只�
 - `engine/reports/`：月报/年报与其封面
 - `engine-config.json`：配置
 - `engine/logs/sidecar.log`：引擎主日志；`logs/sidecar.log`：Python 收集的 sidecar 标准错误
+- `runtime/tsx/<esbuild 版本>/<平台>/`：`/journey_update_tsx` 下载的完整转译器（升级插件不会删）
 
 插件启用并启动后会维护一次，之后每天按 **AstrBot 主机本地时间 04:00** 执行：
 
@@ -564,7 +600,9 @@ sidecar 也只有一个，所以**一个 AstrBot 进程只跑一个旅行，只�
   日志里出现「unique_session 隔离」时 `/journey_debug` 会同时显示原始会话和隔离会话。
 - **插件加载失败**：看 `data/logs/astrbot.log` 里本插件的报错。
 - **提示 Node 不可用**：装 Node 22.7+，或填【高级】Node 可执行文件路径 (`node_path`) 指向 `node.exe`。
-- **`ERR_UNSUPPORTED_TYPESCRIPT_SYNTAX`**：Node 版本过新而插件过旧，把插件更新到 v1.0.3+（或改用 Node 24 LTS）。
+- **`ERR_UNSUPPORTED_TYPESCRIPT_SYNTAX` / `Identifier ... has already been declared`**：当前加载器不是完整转译器。
+  执行 `/journey_update_tsx` 下载当前平台那一份（仅管理员，约 5 MB），再重试原来的操作。
+- **`/journey_update` 预检失败**：回复会给出根因；旧引擎保持运行。若提示需要完整转译器，先发 `/journey_update_tsx`。
 - **sidecar 启动超时**：看 `plugin_data/.../logs/sidecar.log`；确认 Node 22.7+ 和端口可用。
 - **主动消息没来**：确认【主动消息】主动发旅行事件 (`proactive_enabled`)、发给谁 (`event_target`)
   （或先和机器人说一句话）、引擎进程已就绪。

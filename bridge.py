@@ -2,7 +2,8 @@
 
 这一层是 Python 侧唯一碰 AstrBot 之外进程的地方：
 - 找 Node（>=22.7），spawn `engine/sidecar.mjs serve`
-- 通过插件内置的 tsx/esbuild 转换上游 TypeScript，启动和更新预检使用同一入口
+- 按可用性选 TypeScript 加载器：已下载的 tsx → Node 原生转换 → 随包 amaro；
+  探测只读本地文件，完整转译器由用户执行 /journey_update_tsx 显式下载
 - 读 stdout 的 `{"event":"listening","port":N}`，带 token 调 API
 - 心跳、看门狗、退出清理
 """
@@ -14,6 +15,7 @@ import binascii
 import contextlib
 import json
 import os
+import platform
 import re
 import shutil
 import subprocess
@@ -23,6 +25,7 @@ from typing import Any
 
 import aiohttp
 
+from . import tsx_runtime
 from .maintenance import append_sidecar_stderr
 
 PLUGIN_DIR = Path(__file__).resolve().parent
@@ -31,6 +34,7 @@ UPDATER = PLUGIN_DIR / "engine" / "update.mjs"
 RAW_DIR = PLUGIN_DIR / "raw"
 PROMPT_FILE = RAW_DIR / "ENV_PROMPT.md"
 TSX_HOOK = PLUGIN_DIR / "engine" / "register-tsx.mjs"
+AMARO_HOOK = PLUGIN_DIR / "engine" / "amaro" / "register-transform.mjs"
 
 
 class BridgeError(RuntimeError):
@@ -64,6 +68,28 @@ class SidecarBridge:
         self._stopping = False
         self._restarts = 0
         self._stderr_tail: list[str] = []
+        # 加载上游 TS 的方式：'tsx'（已下载完整转译器）/ 'native' / 'amaro'。
+        # 探测过程只读本地文件，绝不联网下载：完整转译器要用户显式执行 /journey_update_tsx。
+        self._ts_mode: str | None = None
+        self._native_ok = False
+        self.node_version = ""
+        self.node_target = ""
+
+    @property
+    def loader_mode(self) -> str:
+        return self._ts_mode or "unknown"
+
+    @property
+    def loader_label(self) -> str:
+        return {
+            "tsx": "tsx（已下载完整转译器）",
+            "native": "native（Node 内置 TypeScript 转换）",
+            "amaro": "amaro（随包 WASM 转译器）",
+        }.get(self.loader_mode, "未探测")
+
+    def refresh_loader(self) -> None:
+        """下载/删除转译器后重新选档；只读本地文件，不联网。"""
+        self._ts_mode = self._detect_ts_mode()
 
     @property
     def ready(self) -> bool:
@@ -99,6 +125,7 @@ class SidecarBridge:
             env["JOURNEY_RAW_DIR"] = str(RAW_DIR)
             env["JOURNEY_COLLAGE_PYTHON"] = sys.executable
             env["JOURNEY_COLLAGE_SCRIPT"] = str(PLUGIN_DIR / "collage.py")
+            env.update(self._loader_env())
             args = [
                 await self._node_path(),
                 "--no-warnings",
@@ -225,11 +252,73 @@ class SidecarBridge:
                 f"需要 Node 22.7+，当前：{text}；"
                 "可在插件配置里指定 node_path"
             )
+        self.node_version = text
+        self.node_target = await self._probe_node_target(path)
+        self._native_ok = await self._probe_native(path)
+        self._ts_mode = self._detect_ts_mode()
+
+    async def _probe_node_target(self, path: str) -> str:
+        try:
+            return await tsx_runtime.node_target(path)
+        except Exception as exc:
+            self.log.warning("[world-journey] 读不出 Node 平台，按本机推断：%s", exc)
+            machine = platform.machine().lower()
+            arch = "arm64" if machine in {"arm64", "aarch64"} else "x64"
+            system = {"win32": "win32", "darwin": "darwin"}.get(sys.platform, "linux")
+            return f"{system}-{arch}"
+
+    def _detect_ts_mode(self) -> str:
+        """三档降级：已下载的 tsx → Node 原生转换 → 随包 amaro。
+
+        这里只做本地探测：缺 tsx 时不会触发任何下载。
+        """
+        if tsx_runtime.installed_binary(self.data_dir, self.node_target) is not None:
+            return "tsx"
+        if self._native_ok:
+            return "native"
+        if AMARO_HOOK.is_file():
+            return "amaro"
+        raise BridgeError(
+            "这个 Node 既没有内置 TypeScript 转换，也没有完整的转译器。"
+            "请装 Node 22.7–25.x，或在插件里执行 /journey_update_tsx 下载完整转译器。"
+        )
+
+    async def _probe_native(self, path: str) -> bool:
+        """真跑一次探针：老 Node 会回 transform，26+ 直接 `bad option` 非 0 退出。"""
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                path,
+                "--no-warnings",
+                "--experimental-transform-types",
+                "-p",
+                "process.features.typescript",
+                stdin=asyncio.subprocess.DEVNULL,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) if os.name == "nt" else 0,
+            )
+            out, _err = await asyncio.wait_for(proc.communicate(), timeout=10)
+        except Exception:
+            return False
+        return proc.returncode == 0 and (out or b"").decode("utf-8", "replace").strip() == "transform"
 
     def _ts_flags(self) -> list[str]:
-        if not TSX_HOOK.is_file():
-            raise BridgeError(f"缺少随包 TypeScript 加载器：{TSX_HOOK}；请重新安装完整插件")
-        return ["--enable-source-maps", "--import", TSX_HOOK.as_uri()]
+        mode = self.loader_mode
+        if mode == "tsx":
+            if not TSX_HOOK.is_file():
+                raise BridgeError(f"缺少随包加载入口：{TSX_HOOK}；请重新安装完整插件")
+            return ["--enable-source-maps", "--import", TSX_HOOK.as_uri()]
+        if mode == "amaro":
+            return ["--enable-source-maps", "--import", AMARO_HOOK.as_uri()]
+        if mode == "native":
+            return ["--experimental-transform-types"]
+        raise BridgeError("TypeScript 加载器尚未探测完成")
+
+    def _loader_env(self) -> dict[str, str]:
+        if self.loader_mode != "tsx":
+            return {}
+        binary = tsx_runtime.installed_binary(self.data_dir, self.node_target)
+        return {"JOURNEY_TSX_BIN": str(binary)} if binary is not None else {}
 
     async def preflight_upstream(self, node: str, stage: Path) -> None:
         # 与 serve 使用同一入口和转换器。仅加载模块，不启动 World。
@@ -238,6 +327,7 @@ class SidecarBridge:
             "LOCALAPPDATA", "APPDATA", "USERNAME", "USER",
         }}
         env["JOURNEY_RAW_DIR"] = str(stage)
+        env.update(self._loader_env())
         proc = await asyncio.create_subprocess_exec(
             node, "--no-warnings", *self._ts_flags(), str(SIDECAR), "preflight",
             cwd=str(PLUGIN_DIR), env=env,

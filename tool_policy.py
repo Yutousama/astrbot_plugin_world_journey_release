@@ -3,16 +3,30 @@ from __future__ import annotations
 
 from typing import Any, Iterable
 
-#: 与 `admin_only_controls` 对应的「控制类」工具：
-#: 出发、回来、点头/接邀约、拍照、点名去吃、留路标。
-#: 命令侧本来就在 `_can_control` 后面；工具侧原来漏了这一道。
+#: 与 `admin_only_controls` 对应的「控制类」工具：会改行程、花钱或对外发布。
+#: 只读工具（journey_now / journey_stats / journey_diary_read / journey_mates 等）
+#: 不在此列，非管理员仍可正常查看她的状态。
 ADMIN_ONLY_TOOLS = frozenset(
     {
+        # 出发 / 回程 / 接邀约 / 发邀约
         "journey_go_to",
         "journey_return_home",
         "journey_accept",
+        "journey_invite",
+        # 花钱
         "journey_photo",
         "journey_eat",
+        "journey_rent_car",
+        "journey_lodging",
+        "journey_hotel_night",
+        "journey_spot_ride",
+        # 改行程
+        "journey_plan_change",
+        "journey_set_slot",
+        "journey_rest",
+        "journey_stay",
+        "journey_give_up",
+        # 对外发布
         "journey_signpost",
     }
 )

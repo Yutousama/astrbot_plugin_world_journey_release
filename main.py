@@ -36,6 +36,7 @@ try:  # AstrBot 推荐的“仅本轮可见”内容块
 except Exception:  # pragma: no cover - 老版本兜底
     TextPart = None  # type: ignore[assignment]
 
+from . import tsx_runtime
 from .access import access_allowed
 from .bridge import BridgeError, RAW_DIR, SidecarBridge, UPDATER
 from .config_map import write_engine_config
@@ -46,7 +47,7 @@ from .profile_scope import (
     AccessDecision, ProfileScope, decide_access, event_plugin_allowed,
     is_auto_profile, owner_ready, profile_umo, target_allowed,
 )
-from .reset import clear_memory_dir
+from .reset import clear_memory_dir, mark_managed
 from .session_policy import SessionPolicy
 from .tool_policy import ADMIN_ONLY_TOOLS, drop_tool_names, tool_needs_admin
 from .upstream_version import downgrade_hint, newest_version, read_pkg_version, version_key
@@ -451,6 +452,7 @@ class WorldJourneyPlugin(Star):
             if not self.bridge.ready:
                 self.bridge.config = self.cfg
                 self._write_engine_config()
+                self._mark_memory_dir()
                 await self.bridge.start()
             if not self._tools:
                 await self._register_tools()
@@ -1276,6 +1278,7 @@ class WorldJourneyPlugin(Star):
         "debug": "journey_debug",
         "reset": "journey_reset",
         "update": "journey_update",
+        "update_tsx": "journey_update_tsx",
     }
 
     @filter.command("jy")
@@ -1334,8 +1337,10 @@ class WorldJourneyPlugin(Star):
             "/journey_debug（/jy debug）　诊断：版本、sidecar、数据目录 [管理员]",
             "/journey_reset confirm（/jy reset confirm）　重置旅行数据 [管理员]",
             "/journey_update [latest|版本]（/jy update …）　从 npm 更新上游源码 [管理员，需在配置打开 allow_upstream_update；更新日志默认不输出，由 update_show_changelog 控制]",
+            "/journey_update_tsx [status]（/jy update_tsx …）　按需下载当前平台的完整 TypeScript 转译器 [管理员；只在更新报错需要时使用]",
             "",
             "[管理员] 的命令默认只限管理员（admin_only_controls 可关）；",
+            "更新上游、下载转译器、重置、诊断始终只限管理员，不受该开关影响。",
             "控制范围 access_scope=target 时，只有「主动消息发给谁」的会话能用以上指令。",
         ])
 
@@ -1829,10 +1834,9 @@ class WorldJourneyPlugin(Star):
         if not self._access_ok(event):
             self._deny_access(event)
             return
-        if not self._can_control(event):
-            yield event.plain_result("这个操作需要管理员。")
+        if not self._is_admin(event):
+            yield event.plain_result("诊断会输出本机路径与会话标识，只有管理员能看。")
             return
-        profile_lines: list[str] = []
         if self.scope.supported:
             route_umo = profile_umo(event)
             current_key = self.scope.key_for_umo(route_umo)
@@ -1864,6 +1868,8 @@ class WorldJourneyPlugin(Star):
             f"上游源码：{RAW_DIR}",
             f"配置：{self.data_dir / 'engine-config.json'}",
             f"sidecar：{self.bridge.base_url or '未启动'}",
+            f"TypeScript 加载器：{self.bridge.loader_label}"
+            f"（平台 {self.bridge.node_target or '未知'}）",
             f"最后 seq：{self.state.get('last_seq', 0)}",
             f"最后会话：{self.state.get('last_umo') or '（无）'}",
             f"主动消息：{'开' if self.cfg.get('proactive_enabled') else '关'}",
@@ -1917,20 +1923,26 @@ class WorldJourneyPlugin(Star):
             return
         yield event.plain_result("正在重置旅行数据；sidecar 会短暂停止。")
         try:
-            await self._reset_journey()
+            notes = await self._reset_journey()
         except Exception as exc:
             yield event.plain_result(f"重置失败：{exc}")
             return
         yield event.plain_result("已重置。她回到出发地，日记、照片和旅行记忆都清空了。")
+        for note in notes or []:
+            yield event.plain_result(note)
 
     @filter.command("journey_update")
     async def journey_update(self, event: AstrMessageEvent):
-        """从 npm 更新上游源码：/journey_update [latest|版本]（需要控制权限）。"""
+        """从 npm 更新上游源码：/journey_update [latest|版本]（仅管理员）。"""
         if not self._access_ok(event):
             self._deny_access(event)
             return
-        if not self._can_control(event):
-            yield event.plain_result("这个操作需要管理员。")
+        # 更新会在插件目录里替换代码，管理员门槛不跟随 admin_only_controls 放宽。
+        if not self._is_admin(event):
+            yield event.plain_result(
+                "更新上游源码始终只有管理员能执行"
+                "（与 admin_only_controls 无关，因为它会替换插件里的代码）。"
+            )
             return
         if not bool(self.cfg.get("allow_upstream_update", False)):
             yield event.plain_result(
@@ -1945,7 +1957,7 @@ class WorldJourneyPlugin(Star):
         try:
             result = await self._update_upstream(version)
         except Exception as exc:
-            yield event.plain_result(f"更新失败：{exc}")
+            yield event.plain_result(f"更新失败：{exc}{self._loader_hint(str(exc))}")
             return
         if result.get("upToDate"):
             yield event.plain_result(f"已经是最新：{result.get('version')}，没有重启。")
@@ -1970,6 +1982,115 @@ class WorldJourneyPlugin(Star):
             yield event.plain_result(chunk)
 
     _CHANGELOG_MAX = 2500
+
+    # ---------------- 完整转译器（用户显式下载） ----------------
+    #: 这些报错来自「基础转译器做不了、完整转译器可以」的真实差异。
+    _LOADER_HINT_PATTERN = re.compile(
+        r"already been declared|strip-only|parameter property|ERR_UNSUPPORTED_TYPESCRIPT_SYNTAX",
+        re.IGNORECASE,
+    )
+
+    def _loader_hint(self, detail: str) -> str:
+        """只有「基础转译器能力不足」时才提示下载；别的失败不诱导用户下载。"""
+        if self.bridge.loader_mode == "tsx":
+            return ""
+        if not self._LOADER_HINT_PATTERN.search(detail or ""):
+            return ""
+        return (
+            f"\n\n当前用的是{self.bridge.loader_label}，这个上游需要完整转译器。"
+            "可以发 /journey_update_tsx，由你确认后只下载当前平台那一份，再重试更新。"
+        )
+
+    def _tsx_status_text(self) -> str:
+        tsx_version, esbuild_version = tsx_runtime.versions()
+        target = self.bridge.node_target or "（尚未探测）"
+        installed = (
+            tsx_runtime.installed_binary(self.data_dir, self.bridge.node_target)
+            if self.bridge.node_target else None
+        )
+        return "\n".join([
+            f"当前加载器：{self.bridge.loader_label}",
+            f"平台：{target}",
+            f"随包清单版本：tsx {tsx_version} / esbuild {esbuild_version}",
+            f"已下载：{installed}" if installed else "已下载：否（执行 /journey_update_tsx 下载当前平台）",
+        ])
+
+    @filter.command("journey_update_tsx")
+    async def journey_update_tsx(self, event: AstrMessageEvent):
+        """按需下载完整转译器：/journey_update_tsx [status]（仅管理员）。"""
+        if not self._access_ok(event):
+            self._deny_access(event)
+            return
+        # 会从网上下载并执行二进制，管理员门槛不跟随 admin_only_controls 放宽。
+        if not self._is_admin(event):
+            yield event.plain_result("下载完整转译器只有管理员能执行（会下载并运行二进制）。")
+            return
+        if self._command_arg(event).strip().lower() in {"status", "状态"}:
+            yield event.plain_result(self._tsx_status_text())
+            return
+        if bool(self.cfg.get("offline", False)):
+            yield event.plain_result(
+                "插件开着【高级】离线模式，不会联网下载转译器；先关掉离线模式再试。"
+            )
+            return
+        try:
+            node = await self.bridge.node_executable()
+            target = await tsx_runtime.node_target(node)
+        except Exception as exc:
+            yield event.plain_result(f"读不出当前平台，未下载：{exc}")
+            return
+        tsx_version, esbuild_version = tsx_runtime.versions()
+        yield event.plain_result(
+            f"正在下载当前平台（{target}）的完整转译器 tsx {tsx_version} / esbuild {esbuild_version}。"
+            "只下载这一份，并按清单校验 npm sha512 与官方 sha256。"
+        )
+        async with self._upstream_update_lock:
+            info: dict[str, Any] | None = None
+            error: str = ""
+            try:
+                info = await tsx_runtime.download(
+                    self.data_dir,
+                    target,
+                    str(self.cfg.get("upstream_registry") or "https://registry.npmjs.org"),
+                )
+                async with self._ready_lock:
+                    await self._restart_with_loader()
+            except Exception as exc:
+                error = str(exc)
+        if info is None or error:
+            yield event.plain_result(
+                f"没有切换成功：{error}\n当前加载器仍是{self.bridge.loader_label}，旅行照常可用。"
+            )
+            return
+        action = "已存在，直接复用" if info.get("cached") else "已下载并校验"
+        yield event.plain_result(
+            f"完整转译器{action}：{info.get('path')}（{int(info.get('bytes') or 0) // 1024} KB，平台 {target}）。"
+            f"\n当前加载器：{self.bridge.loader_label}；之后可再发 /journey_update 更新上游。"
+        )
+
+    async def _restart_with_loader(self) -> None:
+        """下载后重启 sidecar，让它带上新的加载器；失败时保持旧进程。"""
+        was_ready = self.bridge.ready
+        if was_ready:
+            await self._cancel_photo_task()
+            if self.pump is not None:
+                await self.pump.stop()
+                self.pump = None
+            await self.bridge.stop()
+            self._unregister_tools()
+        self.bridge.refresh_loader()
+        if self.bridge.loader_mode != "tsx":
+            raise BridgeError("转译器文件已就位，但加载器没有切到 tsx；请重新加载插件")
+        if not was_ready:
+            return
+        try:
+            await self.bridge.start()
+            await self._register_tools()
+            self._start_pump()
+        except Exception:
+            with contextlib.suppress(Exception):
+                await self.bridge.stop()
+            raise
 
     def _changelog_slice(self, old_version: str, new_version: str) -> str:
         """从上游 CHANGELOG.md 截取「旧版 → 新版」的更新段落；读不到或没收录就返回空串。
@@ -2111,7 +2232,7 @@ class WorldJourneyPlugin(Star):
             _force_rmtree(backup)
 
     # ---------------- 重置旅行 ----------------
-    async def _reset_journey(self) -> None:
+    async def _reset_journey(self) -> list[str]:
         memory_dir = self._effective_memory_dir()
         await self._stop_diary_task()
         await self._cancel_photo_task()
@@ -2124,8 +2245,9 @@ class WorldJourneyPlugin(Star):
         if self.engine_dir.exists():
             _force_rmtree(self.engine_dir)
         self.engine_dir.mkdir(parents=True, exist_ok=True)
-        if memory_dir is not None:
-            clear_memory_dir(memory_dir, self.engine_dir)
+        notes = clear_memory_dir(memory_dir, self.engine_dir) if memory_dir is not None else []
+        for note in notes:
+            logger.warning("[world-journey] %s", note)
 
         # 保留 last_umo（主动消息还发同一个会话），只重置事件游标。
         self.state["last_seq"] = 0
@@ -2142,6 +2264,16 @@ class WorldJourneyPlugin(Star):
         await self._register_tools()
         self._start_pump()
         self._start_diary_task()
+        return notes
+
+    def _mark_memory_dir(self) -> None:
+        """外置日记目录第一次被本插件使用时写标记；重置只清理带标记的目录。"""
+        try:
+            memory_dir = self._effective_memory_dir()
+            if memory_dir is not None and mark_managed(memory_dir):
+                logger.info("[world-journey] 已在外置日记目录写入管理标记：%s", memory_dir)
+        except Exception as exc:
+            logger.debug("[world-journey] 写日记目录标记失败：%s", exc)
 
     def _effective_memory_dir(self) -> Path | None:
         raw = ""
