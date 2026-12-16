@@ -836,11 +836,7 @@ class WorldJourneyPlugin(Star):
     async def _write_auto_diary(self, snap: dict[str, Any], date_key: str) -> None:
         if not self._owner_ready():
             return
-        hint = self._diary_notify_target()
-        if not hint:
-            last = str(self.state.get("last_umo") or "").strip()
-            hint = last if self._target_allowed(last) else ""
-        provider = await self._get_provider(hint)
+        provider = await self._get_provider()
         if provider is None:
             raise RuntimeError("AstrBot 没有可用的 LLM provider")
         system_prompt = await self.bridge.prompt()
@@ -1087,9 +1083,19 @@ class WorldJourneyPlugin(Star):
             body = body[:4000].rstrip() + "…"
         return body
 
-    async def _get_provider(self, umo: str | None = None):
-        """取 owner 配置的 LLM provider（自动日记用它，别用默认配置的模型/人格）。"""
-        umo = str(umo or "").strip() or None
+    async def _get_provider(self):
+        """指定模型时只按 ID 获取；留空才按日记目标会话选择。"""
+        provider_id = str(self.cfg.get("llm_provider_id") or "").strip()
+        if provider_id:
+            provider = self.context.get_provider_by_id(provider_id=provider_id)
+            if not callable(getattr(provider, "text_chat", None)):
+                raise RuntimeError("【基本】插件使用的 LLM 模型不可用，请检查该对话模型是否已启用")
+            return provider
+
+        umo = self._diary_notify_target()
+        if not umo:
+            last = str(self.state.get("last_umo") or "").strip()
+            umo = last if self._target_allowed(last) else None
 
         def call(getter):
             if umo is None:

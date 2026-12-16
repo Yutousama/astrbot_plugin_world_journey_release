@@ -10,6 +10,13 @@
     "default": "",
     "hint": "从下拉列表里选当前旅行归属哪份 AstrBot 配置文件；列表在插件重载时刷新，也可手填配置文件名 / ID。选「自动」= 跟随 event_target / 已记住的归属；选「重新自动判定」= 清除记住的归属后重新判定。插件在其它配置文件里不注入、不响应命令/工具、不主动发消息。"
   },
+  "llm_provider_id": {
+    "description": "【基本】插件使用的 LLM 模型",
+    "type": "string",
+    "default": "",
+    "_special": "select_provider",
+    "hint": "从 AstrBot 已配置的对话模型中选择，当前用于自动写日记。留空跟随目标会话，没有可用会话时由 AstrBot 默认选择。指定的模型不可用时只重试，不换模型。不影响日常聊天和生图。"
+  },
   "home_city": {
     "description": "【旅行】从哪儿出发",
     "type": "string",
