@@ -5,7 +5,7 @@
 
 // factor 表示段进度增长倍率：数值越大，游览越快。
 export const SPEED_FACTORS = Object.freeze({ slow: 0.55, normal: 1, fast: 1.7 });
-export const LEG_DURATIONS = Object.freeze({ same_admin1: 3200, cross_admin1: 4800, cross_country: 6400 });
+const LEG_DURATIONS = Object.freeze({ same_admin1: 3200, cross_admin1: 4800, cross_country: 6400 });
 
 /**
  * 每个阶段以 0–1 的路线进度表示，减速只改变走完这段所需的真实时间。
@@ -58,15 +58,6 @@ export function boundsOfPoints(points) {
     south = Math.min(south, lat); north = Math.max(north, lat);
   }
   return { west, south, east, north };
-}
-
-export function mergeBounds(...bounds) {
-  const valid = bounds.filter(Boolean);
-  if (!valid.length) return null;
-  return {
-    west: Math.min(...valid.map((b) => b.west)), east: Math.max(...valid.map((b) => b.east)),
-    south: Math.min(...valid.map((b) => b.south)), north: Math.max(...valid.map((b) => b.north)),
-  };
 }
 
 function mercatorX(lon) { return (lon + 180) / 360; }

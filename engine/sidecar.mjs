@@ -2126,7 +2126,6 @@ var RawBridge = class {
   opts;
   photoContext = new AsyncLocalStorage2();
   photoEvents = null;
-  raw = null;
   world = null;
   cfg = null;
   rawDefaults = null;
@@ -2166,7 +2165,6 @@ var RawBridge = class {
     const defaults = raw.JOURNEY_DEFAULTS();
     const loaded = loadEngineConfig(this.dataDir, this.configPath, defaults);
     if (this.opts.initialOverrides) Object.assign(loaded.cfg, this.opts.initialOverrides);
-    this.raw = raw;
     this.rawDefaults = defaults;
     this.cfg = loaded.cfg;
     this.watcher = new ConfigWatcher(this.configPath, defaults);
@@ -2197,7 +2195,6 @@ var RawBridge = class {
     const world = this.world;
     this.photoEvents = null;
     this.world = null;
-    this.raw = null;
     this.cfg = null;
     this.rawDefaults = null;
     this.watcher = null;

@@ -17,7 +17,7 @@ import subprocess
 import time
 import urllib.parse
 from pathlib import Path
-from datetime import datetime, timezone
+from datetime import datetime
 from typing import Any
 from zoneinfo import ZoneInfo
 
