@@ -116,6 +116,9 @@ PANEL_DROPPED_ENGINE_DEFAULTS: dict[str, Any] = {
 
 VALID_DEPART_MODES = ("pet_decide", "ask_user", "auto")
 
+# 未填写 Hub 总服地址时的默认公共总服；显式留空保持为空（例如改用自建 meet_url）。
+DEFAULT_HUB_URL = "https://hub.cooppetsjourney.top"
+
 # 新版 schema 的默认周数（≈ 旧「6 个月」）。迁移只在用户没动过新键时生效。
 MAX_TRIP_WEEKS_DEFAULT = 26
 _MONTHS_TO_WEEKS = 4.345
@@ -164,6 +167,9 @@ def build_engine_config(
     for plugin_key, engine_key in FIELD_MAP.items():
         if plugin_key in config and config[plugin_key] is not None:
             engine[engine_key] = config[plugin_key]
+
+    # 老配置缺这个键时也按新默认接入公共 Hub；显式留空则尊重为不接入。
+    engine.setdefault("hubUrl", DEFAULT_HUB_URL)
 
     _migrate_max_trip(config, engine, log)
     _migrate_image_compat(config, engine, log)
