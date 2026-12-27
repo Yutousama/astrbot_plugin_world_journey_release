@@ -4,16 +4,19 @@
 - `debounce`：等待 `debounce_seconds` 后逐条发。
 - 顺序：遇到 debounce 就暂停向前消费，等它发完再继续，保证 last_seq 不会跨过未发事件。
 - 崩溃重启可能重复发一条（at-least-once），不丢。
+- `event_handler`：可选的事件接管钩子；在普通投递前调用，返回 True 表示已自行处理（例如把 pet_decide 发车提醒交给 LLM），不再原样发到会话。
 """
 from __future__ import annotations
 
 import asyncio
 import contextlib
+import inspect
 import time
 from datetime import datetime
 from typing import Any, Callable, Awaitable
 
 from .bridge import SidecarBridge
+from .invite_decision import is_pool_invite_event, neutralize_pool_invite_text
 
 
 # 匹配同一结构化场景的近邻事件，不把同一天再次到访算成一次。
@@ -21,6 +24,12 @@ SCENE_WINDOW_SECONDS = 180.0
 AUTO_PHOTO_WAIT_SECONDS = 15.0
 AUTO_PHOTO_POLL_SECONDS = 2.0
 SCENE_HISTORY_LIMIT = 32
+
+# 上游 2.23.0：journey.update 是给模型「下次聊天时转告」的上下文，不直接当聊天消息发，
+# 也不配图。2.23.1 的 journey.mailtrip 依赖 Life 的 life_social 工具，AstrBot 没有，
+# 直接吞掉，避免模型被引导去调用不存在的工具。
+CONTEXT_ONLY_EVENTS = frozenset({"journey.update"})
+UNSUPPORTED_EVENTS = frozenset({"journey.mailtrip"})
 
 
 def _scene(event: dict[str, Any]) -> tuple[str, float] | None:
@@ -54,6 +63,10 @@ class EventPump:
         target: str,
         fallback_umo: Callable[[], str],
         image_factory: Callable[[dict[str, Any]], Awaitable[tuple[bytes | None, str]]] | None = None,
+        remember_report: Callable[[str, str], Awaitable[None] | None] | None = None,
+        on_delivered: Callable[[dict[str, Any], str], None] | None = None,
+        deliver_enabled: Callable[[], bool] | None = None,
+        event_handler: Callable[[dict[str, Any], str], Awaitable[bool]] | None = None,
     ) -> None:
         self.bridge = bridge
         self.state = state
@@ -66,6 +79,10 @@ class EventPump:
         self.target = target.strip()
         self.fallback_umo = fallback_umo
         self.image_factory = image_factory
+        self.remember_report = remember_report
+        self.on_delivered = on_delivered
+        self.deliver_enabled = deliver_enabled
+        self.event_handler = event_handler
         self._stop = asyncio.Event()
         self._task: asyncio.Task[None] | None = None
         self._pending: dict[str, tuple[float, dict[str, Any]]] = {}
@@ -221,20 +238,51 @@ class EventPump:
     async def _send_event(self, event: dict[str, Any]) -> None:
         target = self.target or self.fallback_umo().strip()
         text = str(event.get("text") or "").strip()
-        # 上游那张「好/不好」卡片是给面板按钮的；聊天里没有面板，
-        # 就在问题后面补一句能用的一句话答案，不然这条事件只是噪音。
-        if str(event.get("type") or "") == "journey.ask" and "/journey_yes" not in text:
-            text += "\n（想点头就发 /journey_yes 或 /jy yes；这次先不就 /journey_no。）"
+        kind = str(event.get("type") or "")
+        if kind in UNSUPPORTED_EVENTS:
+            self.log.debug("[world-journey] 跳过不适用的第三方扩展事件 %s（seq=%s）", kind, event.get("seq"))
+            return
+        deliver_enabled = True if self.deliver_enabled is None else self.deliver_enabled()
+        if not deliver_enabled:
+            # 主动消息关着时默认静默；但「是否自动同意结伴」仍要能在后台看到池内找伴提醒。
+            if is_pool_invite_event(event) and self.on_delivered is not None:
+                try:
+                    self.on_delivered(event, target)
+                except Exception as exc:
+                    self.log.warning("[world-journey] 静默事件回调失败（seq=%s）：%s", event.get("seq"), exc)
+            return
         if not target:
             self.log.warning("[world-journey] 主动事件没有目标会话；只推进 seq。配置 event_target 或先和机器人说句话。")
             return
+        if self.event_handler is not None:
+            try:
+                handled = await self.event_handler(event, target)
+            except Exception as exc:
+                self.log.warning("[world-journey] 事件接管处理失败（seq=%s）：%s", event.get("seq"), exc)
+                handled = False
+            if handled:
+                self._notify_delivered(event, target)
+                return
+        if kind in CONTEXT_ONLY_EVENTS:
+            if self.remember_report is not None and text:
+                maybe = self.remember_report(target, text)
+                if inspect.isawaitable(maybe):
+                    await maybe
+            return
+        # 上游那张「好/不好」卡片是给面板按钮的；聊天里没有面板，
+        # 就在问题后面补一句能用的一句话答案，不然这条事件只是噪音。
+        if kind == "journey.ask" and "/journey_yes" not in text:
+            text += "\n（想点头就发 /journey_yes 或 /jy yes；这次先不就 /journey_no。）"
+        if is_pool_invite_event(event):
+            text = neutralize_pool_invite_text(text)
 
         photo_bytes: bytes | None = None
         photo_note = ""
         photo = event.get("photo")
         scene = _scene(event)
         automatic = _is_automatic_photo(event)
-        is_report = event.get("type") != "journey.photo"
+        # 池内找伴提醒马上要交给 LLM 决策（可能自动接约）；不先等耗时的汇报配图。
+        is_report = kind != "journey.photo" and not is_pool_invite_event(event)
         if automatic and scene and self._seen_scene("report", target, scene):
             # 只抑制自动照的聊天通知；相册和 sidecar 事件原样保留。
             self.log.info("[world-journey] 同场景汇报图已送达，跳过自动照片通知（seq=%s）", event.get("seq"))
@@ -268,9 +316,18 @@ class EventPump:
                 sent_image = await self.deliver(target, text, photo_bytes)
                 if sent_image and photo_bytes and image_kind and scene:
                     self._remember_scene(image_kind, target, scene)
+                self._notify_delivered(event, target)
                 return
             except Exception as exc:
                 if attempt >= 2:
                     self.log.warning("[world-journey] 主动消息发送失败（seq=%s）：%s", event.get("seq"), exc)
                     return
                 await asyncio.sleep(1 + attempt)
+
+    def _notify_delivered(self, event: dict[str, Any], target: str) -> None:
+        if self.on_delivered is None:
+            return
+        try:
+            self.on_delivered(event, target)
+        except Exception as exc:
+            self.log.warning("[world-journey] 事件送达回调失败（seq=%s）：%s", event.get("seq"), exc)

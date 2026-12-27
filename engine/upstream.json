@@ -1,8 +1,8 @@
 {
   "package": "coopani-world-journey",
-  "version": "2.15.8",
-  "sha256": "12c4c4d92009791f806171822ee5b39f121fc6ae068cd6a550593f059adc9208",
-  "fileCount": 83,
-  "builtAt": "2026-12-11T15:18:33.458Z",
-  "bridgeVersion": "1.0.13"
+  "version": "2.23.2",
+  "sha256": "97ee217bc4683582def24bc3d368bc4797c5b732dad0008d8467ac28ba0591c3",
+  "fileCount": 95,
+  "builtAt": "2026-12-27T09:26:10.086Z",
+  "bridgeVersion": "1.1.0"
 }

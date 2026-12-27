@@ -18,7 +18,11 @@ FIELD_MAP: dict[str, str] = {
     "speed": "speed",
     "beat_gap": "beatGap",
     "rest_days": "restDays",
-    "ask_before_depart": "askBeforeDepart",
+    # 2.22.0 起发车方式改由三档 departMode 决定；旧的 ask_before_depart
+    # 由 _migrate_depart_mode() 折算成新键，不再直接映射给上游（直接映射时
+    # 上游默认的 departMode=pet_decide 会盖住旧开关，用户的设置会静默失效）。
+    "depart_mode": "departMode",
+    "return_home_mode": "returnHomeMode",
     # 0.8.6 起上游把「一次最多在外」从月改成周（maxTripMonths → maxTripWeeks）。
     # 旧键由 _migrate_max_trip() 换算，不再直接映射 —— 映射了上游也不认，
     # 用户的设置会静默失效（这正是改名最容易漏的那类破坏）。
@@ -26,8 +30,14 @@ FIELD_MAP: dict[str, str] = {
     "with_user": "withUser",
     "money_enabled": "moneyEnabled",
     "budget": "budget",
+    "willingness_enabled": "willingnessEnabled",
+    "will_stay_floor": "willStayFloor",
+    "will_short": "willShort",
+    "will_long": "willLong",
+    "will_far": "willFar",
     "has_license": "hasLicense",
     "meet_url": "meetUrl",
+    "hub_url": "hubUrl",
     "memory_dir": "memoryDir",
     # 1.1.0「车费桥」的三个开关**已从面板去掉**（AstrBot 场景没有写 `ride-pending/` 的邻居扩展）。
     # 上游那三个默认是 true，所以不能「不映射就完事」—— 那样她会因为读到一份陈旧的桥文件，
@@ -47,6 +57,8 @@ FIELD_MAP: dict[str, str] = {
     # 上游 `imagePreset` 的默认本来就是 custom，不映射即等于 custom，不需要额外兜底。
     # 1.6.x 极简提示词：大模型认得这地方时砍掉城市锚点长句。填了反而画歪的人靠这个救。
     "image_minimal": "imageMinimal",
+    "image_enabled": "imageEnabled",
+    "offline_backfill_photo": "offlineBackfillPhoto",
     "image_workflow": "imageWorkflow",
     "image_prompt_node": "imagePromptNode",
     "comfy_negative": "comfyNegative",
@@ -77,6 +89,17 @@ FIELD_MAP: dict[str, str] = {
     # selfie_image_field）**不再映射**：它们在 TS 里优先级高于模型名猜测，映射着就等于
     # 让固定 auto 失效。main.py 的迁移会把它们从配置里清掉；要覆盖就写 extra_config。
     "selfie_size": "selfieSize",
+    # 2.15.17–2.23.0 新增的旅程节奏、作息与更新播报开关。
+    "spot_scheduling_mode": "spotSchedulingMode",
+    "weekday_spot_mode": "weekdaySpotMode",
+    "wait_mode": "waitMode",
+    "wait_day_min_minutes": "waitDayMinMinutes",
+    "wake_hour": "wakeHour",
+    "sleep_hour": "sleepHour",
+    "breakfast_hour": "breakfastHour",
+    "lunch_hour": "lunchHour",
+    "dinner_hour": "dinnerHour",
+    "update_notice_enabled": "updateNoticeEnabled",
 }
 
 # 面板去掉的项 → 引擎侧必须固定成的值。不列在这里的（image_preset、image_shape）
@@ -86,7 +109,12 @@ PANEL_DROPPED_ENGINE_DEFAULTS: dict[str, Any] = {
     "bridgeSpend": False,
     "bridgeDiary": False,
     "bridgeLive": False,
+    # 生图提示词中心需要外部发布包与上游面板，AstrBot 不接；保持内置提示词。
+    # extra_config 在下面最后合并，仍保留用户显式覆盖的口子。
+    "imagePromptSource": "builtin",
 }
+
+VALID_DEPART_MODES = ("pet_decide", "ask_user", "auto")
 
 # 新版 schema 的默认周数（≈ 旧「6 个月」）。迁移只在用户没动过新键时生效。
 MAX_TRIP_WEEKS_DEFAULT = 26
@@ -139,6 +167,7 @@ def build_engine_config(
 
     _migrate_max_trip(config, engine, log)
     _migrate_image_compat(config, engine, log)
+    _migrate_depart_mode(config, engine, log)
     # 面板去掉的项在引擎侧固定住（extra_config 之后仍可覆盖，见下面）。
     for key, value in PANEL_DROPPED_ENGINE_DEFAULTS.items():
         engine.setdefault(key, value)
@@ -167,6 +196,15 @@ def build_engine_config(
                 "、".join(sorted(str(key) for key in extra_obj)),
             )
         engine.update(extra_obj)
+
+    # 上游 2.22.0 仍单独用 askBeforeDepart 管「接邀约前先问用户」：旧的点头
+    # 用户应继续收到卡片；但打开自动结伴时由 LLM 决定后就直接应约，不能再被旧
+    # 标志卡住。到这里 extra_config 已合并，显式覆盖值优先，没覆盖时才推导。
+    engine.setdefault(
+        "askBeforeDepart",
+        str(engine.get("departMode") or "pet_decide") == "ask_user"
+        and not _as_bool(config.get("auto_accept_invites", True)),
+    )
 
     # 云端由 sidecar 分别约束背景和人物；上游不能再加全画面风格前缀。
     for key, default in (("imageBackgroundStyle", "真实摄影"), ("imageCharacterStyle", "动漫画风")):
@@ -260,6 +298,43 @@ def _migrate_max_trip(config: dict[str, Any], engine: dict[str, Any], log: Any =
             "以后请直接配 max_trip_weeks。",
             months, converted,
         )
+
+
+def _as_bool(value: Any) -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        return value.strip().lower() in ("1", "true", "yes", "on")
+    return bool(value)
+
+
+def _migrate_depart_mode(config: dict[str, Any], engine: dict[str, Any], log: Any = None) -> str:
+    """旧 ask_before_depart → 新 departMode（单 41 / 上游 2.22.0）。
+
+    上游默认的 departMode 永远存在，不能只靠「没传新键」判旧配置：
+    旧开关 true 且新值仍停在默认 pet_decide 时，也视为还没迁移。main.py 的
+    _normalize_depart_mode() 会先写回新键并清旧键，这里再兜一层（测试和直接
+    调用 build_engine_config 的老配置也能正确折算）。
+    """
+    raw = str(config.get("depart_mode") or "").strip()
+    legacy = config.get("ask_before_depart") is True
+    if raw in VALID_DEPART_MODES:
+        mode = raw
+    elif raw:
+        if callable(getattr(log, "warning", None)):
+            log.warning("[world-journey] 不认识的发车模式 %s，已按 pet_decide 处理。", raw)
+        mode = "pet_decide"
+    else:
+        mode = "pet_decide"
+    if legacy and mode == "pet_decide":
+        mode = "ask_user"
+        if callable(getattr(log, "info", None)):
+            log.info(
+                "[world-journey] 旧「出门等你点头」已迁到「发车模式=出发前先问我」；"
+                "想恢复旧的自动发车请在插件设置里选 auto。"
+            )
+    engine["departMode"] = mode
+    return mode
 
 
 def _migrate_image_compat(config: dict[str, Any], engine: dict[str, Any], log: Any = None) -> None:

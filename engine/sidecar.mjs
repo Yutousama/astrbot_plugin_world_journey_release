@@ -589,6 +589,34 @@ var RawHost = class {
     this.onEvent?.(stored);
     return refs.length ? { blobs: refs.map((r) => ({ handle: r.handle })) } : {};
   }
+  /**
+   * 上游更新播报的延迟渲染入口。
+   *
+   * 这里没有宿主的「搭车队列」，在调用当下渲染一次并立即入正常事件日志。函数刻意用
+   * rest 参数使 `length === 0`：上游的 beat/road/handoff 只在 `length > 0` 时才启用
+   * 延迟路径，且它们依赖 `onEventsSettled` 清理待发节拍；本壳没有该回执，不能误开。
+   * `journey.update` 的 `skipTogether` 路径不检查 length，因此仍会走到这里。
+   */
+  pushDeferred(...args) {
+    const draft = args[0];
+    if (!draft || typeof draft.render !== "function") return;
+    let rendered;
+    try {
+      rendered = draft.render();
+    } catch (e) {
+      this.log.warn(`\u4E0A\u6E38\u5EF6\u8FDF\u6E32\u67D3\u4E8B\u4EF6\u5931\u8D25\uFF1A${e instanceof Error ? e.message : String(e)}`);
+      return;
+    }
+    const text4 = typeof rendered === "string" ? rendered : rendered && typeof rendered === "object" && typeof rendered.text === "string" ? rendered.text : "";
+    if (!text4) return;
+    const opts = args[1];
+    void this.pushEvent(
+      { type: draft.type, senderKey: draft.senderKey, text: text4 },
+      opts
+    ).catch((e) => {
+      this.log.warn(`\u4E0A\u6E38\u5EF6\u8FDF\u6E32\u67D3\u4E8B\u4EF6\u5165\u961F\u5931\u8D25\uFF1A${e instanceof Error ? e.message : String(e)}`);
+    });
+  }
 };
 function withHostFallback(host, sceneMetadata) {
   return new Proxy(host, {
@@ -597,9 +625,7 @@ function withHostFallback(host, sceneMetadata) {
         return (event, opts) => target.pushEvent(event, opts, sceneMetadata);
       }
       if (prop in target) return Reflect.get(target, prop, receiver);
-      if (typeof prop === "symbol") return void 0;
-      target.log.warn(`\u4E0A\u6E38\u8C03\u7528\u4E86\u672A\u5B9E\u73B0\u7684 host.${String(prop)}\uFF0C\u5DF2\u7528 no-op \u515C\u5E95\uFF1B\u53EF\u80FD\u9700\u8981\u66F4\u65B0 adapter/host.ts\u3002`);
-      return () => void 0;
+      return void 0;
     }
   });
 }
@@ -759,6 +785,60 @@ import { existsSync as existsSync6, readFileSync as readFileSync6 } from "node:f
 import { fileURLToPath as fileURLToPath3 } from "node:url";
 import { dirname as dirname4, join as join7 } from "node:path";
 var ACTION_HEADING = "### \u8EAB\u4F53\u600E\u4E48\u52A8";
+var HOME_BASIS_RE = /\*\*身体基准在 ([^*\n]+?)\*\*（只是出发地，\*\*不是你的出生地或老家\*\*，\*\*别拿它编来历\*\*）/;
+var HOME_EVENT_ROW_OLD = "| `journey.home` | \u56DE\u5230\u51FA\u53D1\u57CE\u5E02 |";
+var HOME_EVENT_ROW_NEW = "| `journey.home` | \u56DE\u5BB6\u4E86\uFF08\u56DE\u5230\u300C\u4ECE\u54EA\u513F\u51FA\u53D1\u300D\u7684\u5BB6\u6240\u5728\u57CE\u5E02\uFF09 |";
+function homeBasisLine(city) {
+  return `**\u4F60\u7684\u5BB6\u5728 ${city}**\uFF08\u8BBE\u7F6E\u91CC\u300C\u4ECE\u54EA\u513F\u51FA\u53D1\u300D\u7684\u90A3\u5EA7\u57CE\u5E02\u5C31\u662F\u4F60\u5BB6\u6240\u5728\u7684\u57CE\u5E02\uFF0C\u56DE\u5230 ${city} \u5C31\u662F\u56DE\u5BB6\uFF0C\u4E0D\u662F\u6765${city}\u65C5\u6E38\uFF1B\u6C14\u5019\u4F53\u611F\u4E5F\u4EE5\u8FD9\u91CC\u4E3A\u57FA\u51C6\u3002\u4F46**\u4E0D\u662F\u4F60\u7684\u51FA\u751F\u5730\u6216\u8001\u5BB6**\uFF0C**\u522B\u62FF\u5B83\u7F16\u6765\u5386**\uFF09`;
+}
+function rewriteHomeForChat(text4) {
+  let changed = false;
+  let out = text4.replace(HOME_BASIS_RE, (_whole, city) => {
+    changed = true;
+    return homeBasisLine(city);
+  });
+  if (out.includes(HOME_EVENT_ROW_OLD)) {
+    out = out.replace(HOME_EVENT_ROW_OLD, HOME_EVENT_ROW_NEW);
+    changed = true;
+  }
+  return { text: out, changed };
+}
+function detectHomecoming(snapshot) {
+  if (!snapshot || typeof snapshot !== "object") return null;
+  const snap = snapshot;
+  const homes = /* @__PURE__ */ new Set();
+  for (const value of [snap.home, snap.tripHome]) {
+    if (typeof value === "string" && value.trim()) homes.add(value.trim());
+  }
+  if (!homes.size) return null;
+  const place = snap.place && typeof snap.place === "object" ? snap.place : null;
+  const here = typeof place?.name === "string" ? place.name.trim() : "";
+  const mode = typeof snap.mode === "string" ? snap.mode : "";
+  if (mode === "staying" && here && homes.has(here)) return { kind: "home", city: here };
+  if (mode === "traveling") {
+    const leg = snap.leg && typeof snap.leg === "object" ? snap.leg : null;
+    const to = typeof leg?.to === "string" ? leg.to.trim() : "";
+    if (!to || !homes.has(to)) return null;
+    const from = typeof leg?.from === "string" && leg.from.trim() ? leg.from.trim() : here;
+    return { kind: "returning", city: to, ...from ? { from } : {} };
+  }
+  return null;
+}
+function homecomingNowLine(home) {
+  if (home.kind === "returning") {
+    const route = home.from ? `\uFF08${home.from} \u2192 ${home.city}\uFF09` : "";
+    return `\u3010\u56DE\u5BB6\u8DEF\u4E0A\u3011\u4F60\u8FD9\u4E00\u7A0B\u662F\u56DE\u300C\u4ECE\u54EA\u513F\u51FA\u53D1\u300D\u7684\u5BB6\u2014\u2014${home.city}${route}\u3002\u8FD9\u662F\u56DE\u5BB6\uFF0C\u4E0D\u662F\u53BB${home.city}\u65C5\u6E38\u3002`;
+  }
+  return `\u3010\u56DE\u5BB6\u3011\u4F60\u6B64\u523B\u6240\u5728\u7684\u57CE\u5E02\u5C31\u662F\u300C\u4ECE\u54EA\u513F\u51FA\u53D1\u300D\u7684\u5BB6\u2014\u2014${home.city}\u3002\u4F60\u5DF2\u7ECF\u56DE\u5BB6\u4E86\uFF0C\u8FD9\u91CC\u662F\u4F60\u5BB6\u6240\u5728\u7684\u57CE\u5E02\uFF0C\u4E0D\u662F\u6765${home.city}\u65C5\u6E38\u3002\u65E5\u7A0B\u91CC\u82E5\u8FD8\u6392\u7740\u300C\u4ECA\u665A\u4F4F\u300D\u7684\u9152\u5E97\u6216\u4F4F\u5904\uFF0C\u4E5F\u4E0D\u6539\u53D8\u4F60\u5DF2\u7ECF\u56DE\u5BB6\u8FD9\u4EF6\u4E8B\uFF1A\u88AB\u95EE\u300C\u600E\u4E48\u56DE\u5BB6\u4E86\u8FD8\u4F4F\u9152\u5E97\u300D\u65F6\uFF0C\u5148\u627F\u8BA4\u8FD9\u662F\u56DE\u5BB6\uFF0C\u518D\u7167\u5B9E\u8BF4\u65E5\u7A0B\u91CC\u8FD8\u6392\u7740\u4F4F\u5904\uFF1B\u522B\u5426\u8BA4\u56DE\u5BB6\u3001\u522B\u6539\u53E3\u8BF4\u8FD9\u91CC\u4E0D\u662F\u4F60\u5BB6\uFF0C\u4E5F\u522B\u7F16\u300C\u5DF2\u7ECF\u4F4F\u56DE\u5BB6\u91CC\u300D\u8FD9\u79CD\u6CA1\u6709\u7684\u4E8B\u5B9E\u3002`;
+}
+function markHomecomingVars(vars, home) {
+  const out = { ...vars };
+  if (!home) return out;
+  out["journey.status"] = home.kind === "home" ? `\u56DE\u5BB6\uFF5C${home.city}` : `\u56DE\u5BB6\u8DEF\u4E0A\uFF5C${home.from ? `${home.from} \u2192 ` : ""}${home.city}`;
+  out["journey.now"] = `${homecomingNowLine(home)}
+${String(vars["journey.now"] ?? "")}`;
+  return out;
+}
 var CHAT_FOOTER = [
   "",
   "### \u804A\u5929\u5E73\u53F0",
@@ -800,7 +880,10 @@ ${CHAT_FOOTER}`,
   };
 }
 function sanitizePlatformText(text4) {
-  return text4.replace(/（装了一起听歌可用\s*music_pick）/g, "").replace(/music_pick/g, "").replace(/[ \t]+\n/g, "\n");
+  return text4.replace(/（装了一起听歌可用\s*music_pick）/g, "").replace(/music_pick/g, "").replace(
+    /要增删让他去「她此刻」面板改/g,
+    "\u8981\u589E\u5220\u8BA9\u4E3B\u4EBA\u53D1 /journey_owner_plan \u547D\u4EE4\u6539\uFF08AstrBot \u6CA1\u6709\u300C\u5979\u6B64\u523B\u300D\u9762\u677F\uFF09"
+  ).replace(/[ \t]+\n/g, "\n");
 }
 var VAR_RE = /\{\{\s*([\w.]+)\s*\}\}/g;
 function buildPrompt(vars, promptPath) {
@@ -816,8 +899,13 @@ function buildPrompt(vars, promptPath) {
     missing.add(name);
     return whole;
   });
+  const sanitized = sanitizePlatformText(text4);
+  const homed = rewriteHomeForChat(sanitized);
+  if (!homed.changed) {
+    warnings.push("\u4E0A\u6E38 ENV_PROMPT.md \u91CC\u6CA1\u627E\u5230\u300C\u8EAB\u4F53\u57FA\u51C6\u5728\u2026\uFF08\u53EA\u662F\u51FA\u53D1\u5730\u2026\uFF09\u300D\u90A3\u53E5\uFF0C\u56DE\u5BB6\u53E3\u5F84\u672A\u80FD\u6539\u5199\uFF1B\u8BF7\u68C0\u67E5 adapter/prompt.ts\u3002");
+  }
   return {
-    text: sanitizePlatformText(text4),
+    text: homed.text,
     missing: [...missing],
     path: file.path,
     warnings
@@ -1974,13 +2062,33 @@ function text2(value) {
 }
 
 // adapter/bridge.ts
-var BRIDGE_VERSION = true ? "1.0.13" : "dev";
+var BRIDGE_VERSION = true ? "1.1.0" : "dev";
 var DEFAULT_BOT_NAME = "AstrBot\u5927\u80A5\u9C7C";
 var PET_NAME_LIMIT = 24;
 var INVISIBLE = /[\u00AD\u200B-\u200F\u2060\uFEFF]/g;
 function normalizeBotName(raw) {
   const cleaned = String(raw ?? "").replace(INVISIBLE, "").replace(/[\u0000-\u001f\u007f]+/g, " ").replace(/\s+/g, " ").trim().slice(0, PET_NAME_LIMIT);
   return cleaned || DEFAULT_BOT_NAME;
+}
+var CROSS_CITY_CHARTER_WORD_RE = /(?:跨城)?包车|cross[\s_-]*city[\s_-]*charter|\bcharter\b/i;
+function sanitizePlatformToolText(value) {
+  return value.replace(/; when at home and Simulated Fish Life is active, use life_photo instead/g, "").replace(/ \(syncs with Life outfit\)/g, "").replace(/, and restores satiety on the life side/g, "").replace(/跨城包车[\/、]?/g, "").replace(/cross[\s_-]*city[\s_-]*charter[\/,、]?/gi, "").replace(/[ \t]{2,}/g, " ");
+}
+function sanitizeSchemaForAstrBot(value) {
+  if (Array.isArray(value)) return value.map(sanitizeSchemaForAstrBot);
+  if (!value || typeof value !== "object") return value;
+  const out = {};
+  for (const [key, child] of Object.entries(value)) {
+    out[key] = key === "description" && typeof child === "string" ? sanitizePlatformToolText(child) : sanitizeSchemaForAstrBot(child);
+  }
+  return out;
+}
+function sanitizeToolDeclForAstrBot(tool) {
+  return {
+    ...tool,
+    description: sanitizePlatformToolText(String(tool.description ?? "")),
+    parameters: sanitizeSchemaForAstrBot(tool.parameters)
+  };
 }
 function readLocalNowPlaying(dataDir) {
   try {
@@ -2139,19 +2247,36 @@ var RawBridge = class {
     return await ui.invoke("now", "snapshot", []);
   }
   now() {
-    const vars = this.w().envPromptVars();
-    return sanitizePlatformText(String(vars["journey.now"] ?? ""));
+    return sanitizePlatformText(String(this.promptVars()["journey.now"] ?? ""));
   }
   promptVars() {
-    return this.w().envPromptVars();
+    return markHomecomingVars(this.w().envPromptVars(), this.homecoming());
   }
   prompt() {
     return buildPrompt(this.promptVars(), this.promptPath ?? join9(this.rawDir, "ENV_PROMPT.md"));
   }
+  /**
+   * 此刻是否在回家（或正回家路上）。
+   *
+   * 上游状态里，她回到「从哪儿出发」那座城市时若还停在 staying（日程里住酒店），
+   * `journey.status` 只会写「在目的地｜X」——模型看到住酒店就不承认这是回家。
+   * 这里用上游公开的 uiSnapshot() 取此刻城市 / 家 / 在途目的地，交给提示词打标记。
+   * uiSnapshot 不在了或抛错时安静退回不标记，不影响提示词本身。
+   */
+  homecoming() {
+    try {
+      const world = this.w();
+      if (typeof world.uiSnapshot !== "function") return null;
+      return detectHomecoming(world.uiSnapshot());
+    } catch {
+      return null;
+    }
+  }
   tools() {
     const tools = this.w().tools();
-    if (text(this.cfg?.imageProtocol).toLowerCase() === "comfyui") return tools;
-    return tools.map((tool) => {
+    const safeTools = tools.map(sanitizeToolDeclForAstrBot);
+    if (text(this.cfg?.imageProtocol).toLowerCase() === "comfyui") return safeTools;
+    return safeTools.map((tool) => {
       if (tool.name !== "journey_photo") return tool;
       const properties = record(tool.parameters.properties);
       return {
@@ -2169,10 +2294,25 @@ var RawBridge = class {
     });
   }
   async callTool(name, args) {
+    return this.markHomecomingToolResult(name, await this.callToolRaw(name, args));
+  }
+  /** `journey_now` 也是她每回合看的「现状」；回家时与聊天注入同一口径。 */
+  markHomecomingToolResult(name, result) {
+    if (name !== "journey_now" || result.isError || !this.homecoming()) return result;
+    const marked = sanitizePlatformText(String(this.promptVars()["journey.now"] ?? ""));
+    return marked ? { ...result, text: marked } : result;
+  }
+  async callToolRaw(name, args) {
     const tool = this.w().tools().find((t) => t.name === name);
     if (!tool) return { text: `\u6CA1\u6709\u8FD9\u4E2A\u5DE5\u5177\uFF1A${name}`, isError: true };
     try {
       const input = record(args);
+      if (name === "journey_go_to" && CROSS_CITY_CHARTER_WORD_RE.test(text(input.mode))) {
+        return {
+          text: "AstrBot \u6CA1\u6709\u5B89\u88C5\u9C7C\u9C7C\u51FA\u884C\uFF0C\u4E0D\u80FD\u8DE8\u57CE\u5305\u8F66\uFF1B\u8BF7\u6539\u7528\u9AD8\u94C1\u3001\u98DE\u673A\u3001\u81EA\u9A7E\u3001\u8F6E\u8239\u3001\u6B65\u884C\u7B49\u4EA4\u901A\u65B9\u5F0F\u3002",
+          isError: true
+        };
+      }
       if (name !== "journey_photo" || input.__journeyLlmPhoto !== true) {
         if (name === "journey_photo" && (input.view === "sky" || input.subject === "sky")) {
           const scene = { cast: "scene", collage: false, roleDescription: "" };
@@ -2300,11 +2440,35 @@ var RawBridge = class {
       return { ok: false, reason: e instanceof Error ? e.message : String(e) };
     }
   }
-  /** 叫她回来（上游面板「回来」按钮；`journey_return_home` 工具走的是同一条腿）。 */
-  async returnHome() {
+  /**
+   * 叫她回来（上游面板「回来」按钮；`journey_return_home` 工具走的是同一条腿）。
+   *
+   * 上游 2.23.2 在 `returnHomeMode=ask`、又不传 mode 时，会一边写入待选问答、
+   * 一边按「被叫回」立即到家，留下永远清不掉的 `pendingReturnChoice`。
+   * 这里必须带明确 mode：默认 instant（「叫她回来」= 立刻回家），由 Python 命令
+   * 按配置/用户选择传 travel 或 instant。
+   */
+  async returnHome(mode = "instant") {
     try {
-      const snapshot = await this.ui.invoke("now", "returnHome", []);
+      const snapshot = await this.ui.invoke("now", "returnHome", [mode]);
       return { ok: true, text: this.now(), snapshot };
+    } catch (e) {
+      return { ok: false, reason: e instanceof Error ? e.message : String(e) };
+    }
+  }
+  /** 共同行程：只能通过上游面板方法写入，不直接动 state.json。 */
+  async ownerPlanAdd(input) {
+    try {
+      const snapshot = await this.ui.invoke("now", "ownerPlanAdd", [input]);
+      return { ok: true, text: "\u5DF2\u52A0\u5165\u5171\u540C\u884C\u7A0B\u3002", snapshot };
+    } catch (e) {
+      return { ok: false, reason: e instanceof Error ? e.message : String(e) };
+    }
+  }
+  async ownerPlanRemove(id) {
+    try {
+      const snapshot = await this.ui.invoke("now", "ownerPlanRemove", [{ id }]);
+      return { ok: true, text: "\u5DF2\u4ECE\u5171\u540C\u884C\u7A0B\u79FB\u9664\u3002", snapshot };
     } catch (e) {
       return { ok: false, reason: e instanceof Error ? e.message : String(e) };
     }
@@ -2352,6 +2516,7 @@ var RawBridge = class {
       answer.photoSubject = "subject" in props;
       answer.photoFocus = "focus" in props;
       answer.photoDescribe = "describe" in props;
+      answer.photoPrompt = "prompt" in props;
       answer.planChange = names.has("journey_plan_change");
       answer.setSlot = names.has("journey_set_slot");
       answer.eat = names.has("journey_eat");
@@ -2966,7 +3131,44 @@ async function handle(req, res, opts) {
     return;
   }
   if (method === "POST" && path === "/api/return-home") {
-    const result = await opts.bridge.returnHome();
+    const raw = await readJsonBody(req);
+    const body = raw && typeof raw === "object" && !Array.isArray(raw) ? raw : {};
+    const mode = body.mode;
+    if (mode !== void 0 && mode !== "travel" && mode !== "instant") {
+      json(res, 400, { ok: false, error: "mode \u53EA\u80FD\u662F travel \u6216 instant" });
+      return;
+    }
+    const result = await opts.bridge.returnHome(mode ?? "instant");
+    json(res, result.ok ? 200 : 409, result);
+    return;
+  }
+  if (method === "POST" && path === "/api/owner-plan/add") {
+    const raw = await readJsonBody(req);
+    const body = raw && typeof raw === "object" && !Array.isArray(raw) ? raw : {};
+    const city = typeof body.city === "string" ? body.city.trim() : "";
+    if (!city) {
+      json(res, 400, { ok: false, error: "\u7F3A\u5C11\u57CE\u5E02\u540D" });
+      return;
+    }
+    const result = await opts.bridge.ownerPlanAdd({
+      city,
+      ...typeof body.days === "number" ? { days: body.days } : {},
+      ...typeof body.spot === "string" ? { spot: body.spot } : {},
+      ...typeof body.note === "string" ? { note: body.note } : {},
+      ...body.source === "owner" || body.source === "both" ? { source: body.source } : {}
+    });
+    json(res, result.ok ? 200 : 409, result);
+    return;
+  }
+  if (method === "POST" && path === "/api/owner-plan/remove") {
+    const raw = await readJsonBody(req);
+    const body = raw && typeof raw === "object" && !Array.isArray(raw) ? raw : {};
+    const id = typeof body.id === "string" ? body.id.trim() : "";
+    if (!id) {
+      json(res, 400, { ok: false, error: "\u7F3A\u5C11\u8981\u5220\u9664\u7684\u884C\u7A0B id" });
+      return;
+    }
+    const result = await opts.bridge.ownerPlanRemove(id);
     json(res, result.ok ? 200 : 409, result);
     return;
   }

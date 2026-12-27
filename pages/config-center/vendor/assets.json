@@ -1,0 +1,20 @@
+{
+  "maplibre": {
+    "version": "5.24.2",
+    "js": "e9981d3455ab05bc493f11b7ec16148d4445335722dc1f48effb8abccf896db9",
+    "css": "ab1e70d59ec40465bae7e7030da2f3ccf28133fd502e62bd598eefbadfd7a732"
+  },
+  "geo": {
+    "d3Geo": "3.1.2",
+    "topojsonClient": "3.1.0",
+    "js": "22764cbd9d7be9a28e35ed1b9a87067c9dc87b332562e80a3f599911e2f624b7"
+  },
+  "world": {
+    "file": "world-110m.topo.json",
+    "sha256": "4cead7cf47e54d5658f8d30c7557d719e2d450366951430365f5abc0fb854636"
+  },
+  "dashLine": {
+    "file": "china-nine-dash-line.geojson",
+    "sha256": "8bd7e211ad79d68510f3dd6676ce8cede0a51b77ebc1f7a6910dc9f09de1debf"
+  }
+}

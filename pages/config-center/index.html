@@ -1,0 +1,244 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>大肥鱼环游世界</title>
+    <link rel="stylesheet" href="./style.css" />
+  </head>
+  <body>
+    <div id="app" class="app">
+      <header class="hero">
+        <img id="hero-logo" class="hero-logo" width="56" height="56" alt="大肥鱼环游世界" hidden />
+        <div class="hero-text">
+          <h1 id="page-title">大肥鱼环游世界</h1>
+          <p class="hero-sub">她的旅行日记、旅拍照片与插件配置。</p>
+        </div>
+      </header>
+
+      <nav id="tablist" class="tabs" role="tablist" aria-label="页面">
+        <button id="tab-diary" class="tab-btn" type="button" role="tab" aria-selected="true" aria-controls="pane-diary" data-tab="diary">日记</button>
+        <button id="tab-photos" class="tab-btn" type="button" role="tab" aria-selected="false" aria-controls="pane-photos" data-tab="photos" tabindex="-1">旅拍</button>
+        <button id="tab-footprints" class="tab-btn" type="button" role="tab" aria-selected="false" aria-controls="pane-footprints" data-tab="footprints" tabindex="-1">足迹</button>
+        <button id="tab-config" class="tab-btn" type="button" role="tab" aria-selected="false" aria-controls="pane-config" data-tab="config" tabindex="-1">配置</button>
+      </nav>
+
+      <div id="notice" class="notice" role="status" aria-live="polite" hidden>
+        <span id="notice-text"></span>
+        <button id="notice-close" class="notice-close" type="button" aria-label="关闭提示">×</button>
+      </div>
+
+      <div id="fatal" class="state-card state-card-error" role="alert" hidden>
+        <h2>无法打开页面</h2>
+        <p id="fatal-message"></p>
+        <p class="muted">请从 AstrBot WebUI 的插件页面打开此视图；旧版 AstrBot 可在原生插件配置页修改配置。</p>
+        <button id="fatal-retry" class="btn btn-primary" type="button">重试</button>
+      </div>
+
+      <div id="panes">
+        <section id="pane-diary" class="tab-panel" role="tabpanel" aria-labelledby="tab-diary">
+          <div class="diary-page">
+            <section class="calendar-card" aria-label="日记月历">
+              <div class="calendar-head">
+                <div class="calendar-month-nav">
+                  <button id="calendar-prev-btn" class="calendar-nav-btn" type="button" aria-label="上个月">‹</button>
+                  <h2 id="calendar-title" class="calendar-title">日记月历</h2>
+                  <button id="calendar-next-btn" class="calendar-nav-btn" type="button" aria-label="下个月">›</button>
+                </div>
+                <div class="calendar-actions">
+                  <span id="diary-summary" class="calendar-summary">正在翻她的日记…</span>
+                  <button id="calendar-latest-btn" class="btn btn-ghost btn-small" type="button">最近一篇</button>
+                  <button id="diary-refresh-btn" class="btn btn-ghost btn-small" type="button">刷新</button>
+                </div>
+              </div>
+              <div class="calendar-weekdays" aria-hidden="true">
+                <span>一</span><span>二</span><span>三</span><span>四</span><span>五</span><span>六</span><span>日</span>
+              </div>
+              <div id="calendar-grid" class="calendar-grid" role="group" aria-label="选择日期"></div>
+              <div class="calendar-legend">
+                <span><i class="legend-dot" aria-hidden="true"></i>有日记</span>
+                <span>数字 = 当天旅拍张数</span>
+              </div>
+            </section>
+            <article id="diary-reader" class="diary-reader" aria-live="polite" aria-label="日记正文">
+              <div class="state-card"><span class="spinner" aria-hidden="true"></span><span>正在翻开日记…</span></div>
+            </article>
+          </div>
+        </section>
+
+        <section id="pane-photos" class="tab-panel" role="tabpanel" aria-labelledby="tab-photos" hidden>
+          <div class="pane-head">
+            <div>
+              <h2>旅拍</h2>
+              <p id="photos-summary" class="pane-sub">她路上拍下的风景。</p>
+            </div>
+            <div class="pane-actions">
+              <div id="photos-stats" class="stat-chips" aria-label="旅拍统计"></div>
+              <button id="photos-refresh-btn" class="btn btn-ghost btn-small" type="button">刷新</button>
+            </div>
+          </div>
+          <div id="photos-state" class="state-card" role="status"><span class="spinner" aria-hidden="true"></span><span>正在整理她的旅拍…</span></div>
+          <div id="photos-grid" class="photo-grid" hidden></div>
+        </section>
+
+        <section id="pane-footprints" class="tab-panel" role="tabpanel" aria-labelledby="tab-footprints" hidden>
+          <div class="pane-head footprints-head">
+            <div>
+              <h2>足迹</h2>
+              <p id="footprints-summary" class="pane-sub">她走过的地方，以及路上拍下的风景。</p>
+            </div>
+            <div class="pane-actions footprints-actions">
+              <div id="footprints-stats" class="stat-chips" aria-label="足迹统计"></div>
+              <div class="footprints-playback" aria-label="足迹播放控制">
+                <button id="footprints-play-btn" class="btn btn-primary btn-small" type="button" disabled>播放</button>
+                <button id="footprints-replay-btn" class="btn btn-ghost btn-small" type="button" disabled>重播</button>
+                <div id="footprints-speed" class="segmented" role="group" aria-label="播放速度">
+                  <button type="button" data-speed="slow" aria-pressed="false">慢速</button>
+                  <button type="button" data-speed="normal" aria-pressed="true">正常</button>
+                  <button type="button" data-speed="fast" aria-pressed="false">快速</button>
+                </div>
+              </div>
+              <label id="footprints-mode-label" class="footprints-mode-label" hidden>视图
+                <select id="footprints-mode-select">
+                  <option value="auto">自动</option>
+                  <option value="globe">3D 地球</option>
+                </select>
+              </label>
+              <button id="footprints-refresh-btn" class="btn btn-ghost btn-small" type="button">刷新</button>
+            </div>
+          </div>
+          <div id="footprints-notice" class="footprints-notice" role="status" hidden>
+            <span id="footprints-notice-text"></span>
+            <button id="footprints-retry-btn" class="btn btn-small btn-ghost" type="button">重试</button>
+          </div>
+          <div class="footprints-layout">
+            <div class="footprints-stage-card">
+              <div id="footprints-stage" class="footprints-stage" role="region" aria-label="足迹地图或 3D 地球">
+                <div id="footprints-map" class="footprints-map" hidden></div>
+                <canvas id="footprints-globe" class="footprints-globe" role="img" tabindex="0" aria-label="她去过的国家与旅行路线；可拖动，方向键旋转，滚轮缩放" hidden></canvas>
+                <div id="footprints-loading" class="footprints-loading state-card" role="status"><span class="spinner" aria-hidden="true"></span><span>正在找她走过的路…</span></div>
+                <div id="footprints-empty" class="footprints-empty" hidden>
+                  <strong>还没有留下足迹</strong>
+                  <span>等她第一次出门，这里就会亮起第一站。</span>
+                </div>
+                <div class="footprints-hud footprints-hud-top">
+                  <span id="footprints-view-status" class="footprints-pill">足迹总览</span>
+                  <span id="footprints-play-status" class="footprints-pill" hidden></span>
+                  <div id="footprints-progress-wrap" class="footprints-progress" hidden>
+                    <progress id="footprints-progress" max="1" value="0" aria-label="足迹播放进度"></progress>
+                    <span id="footprints-progress-label"></span>
+                  </div>
+                </div>
+                <div class="footprints-hud footprints-hud-bottom">
+                  <div id="footprints-legend" class="footprints-legend" aria-label="图例">
+                    <span><i class="fp-swatch fp-swatch-visited"></i>去过</span>
+                    <span><i class="fp-swatch fp-swatch-current"></i>当前</span>
+                  <span><i class="fp-swatch fp-swatch-home"></i>出发地</span>
+                  <span><i class="fp-swatch fp-swatch-dash"></i>南海断续线</span>
+                  </div>
+                  <div class="footprints-stage-actions">
+                    <span id="footprints-attribution" class="footprints-attribution"></span>
+                    <button id="footprints-rotate-btn" class="btn btn-small btn-ghost" type="button" hidden>暂停自转</button>
+                    <button id="footprints-reset-btn" class="btn btn-small btn-ghost" type="button">复位视野</button>
+                  </div>
+                </div>
+              </div>
+            </div>
+            <aside id="footprints-drawer" class="footprints-drawer" aria-label="足迹详情" aria-live="polite"></aside>
+          </div>
+        </section>
+
+        <section id="pane-config" class="tab-panel" role="tabpanel" aria-labelledby="tab-config" hidden>
+          <div class="config-head">
+            <div>
+              <h2>配置</h2>
+              <p class="pane-sub">只修改需要变的项；保存后写入 AstrBot 插件配置并重载插件。</p>
+            </div>
+            <button id="refresh-btn" class="btn btn-ghost btn-small" type="button" disabled>刷新</button>
+          </div>
+          <div id="config-error" class="state-card state-card-error" role="alert" hidden>
+            <h2>设置读不出来</h2>
+            <p id="config-error-message"></p>
+            <button id="config-retry-btn" class="btn btn-primary" type="button">重试</button>
+          </div>
+          <div id="workspace" class="layout" hidden>
+            <aside class="sidebar" aria-label="配置分组与筛选">
+              <div class="search-block">
+                <label class="filter-label" for="search-input">搜索配置</label>
+                <input
+                  id="search-input"
+                  class="search-input"
+                  type="search"
+                  placeholder="名称 / 变量名 / 说明"
+                  autocomplete="off"
+                  spellcheck="false"
+                />
+                <label class="filter-label" for="type-filter">按配置项类型</label>
+                <select id="type-filter" class="type-filter">
+                  <option value="all">全部类型</option>
+                  <option value="switch">开关</option>
+                  <option value="number">数字</option>
+                  <option value="text">文本</option>
+                  <option value="select">下拉</option>
+                  <option value="list">列表</option>
+                  <option value="files">文件</option>
+                  <option value="secret">密钥</option>
+                </select>
+              </div>
+              <div class="nav-caption">功能分组</div>
+              <nav id="group-nav" class="group-nav" aria-label="功能分组"></nav>
+            </aside>
+
+            <main id="content" class="content" tabindex="-1">
+              <div id="loading-state" class="state-card" role="status">
+                <span class="spinner" aria-hidden="true"></span>
+                <span>正在读取插件配置…</span>
+              </div>
+              <div id="form" class="form" hidden></div>
+            </main>
+          </div>
+
+          <footer id="save-bar" class="save-bar" hidden>
+            <div class="save-inner">
+              <div class="save-summary">
+                <span id="dirty-summary" class="dirty-summary">没有未保存的修改</span>
+                <span class="save-note">保存会重新加载插件，sidecar 短暂重启。</span>
+              </div>
+              <div class="save-actions">
+                <button id="reset-all-btn" class="btn btn-ghost" type="button" disabled>撤销全部修改</button>
+                <button id="save-btn" class="btn btn-primary" type="button" disabled>保存并生效</button>
+              </div>
+            </div>
+          </footer>
+        </section>
+      </div>
+
+      <div id="lightbox" class="lightbox" hidden role="dialog" aria-modal="true" aria-label="照片查看器">
+        <div id="lightbox-backdrop" class="lightbox-backdrop"></div>
+        <div class="lightbox-frame">
+          <button id="lightbox-close" class="lightbox-control lightbox-close" type="button" aria-label="关闭照片查看器">×</button>
+          <button id="lightbox-prev" class="lightbox-control lightbox-prev" type="button" aria-label="上一张照片">‹</button>
+          <button id="lightbox-next" class="lightbox-control lightbox-next" type="button" aria-label="下一张照片">›</button>
+          <div class="lightbox-media">
+            <div id="lightbox-loading" class="lightbox-loading"><span class="spinner" aria-hidden="true"></span><span>正在翻开这一张…</span></div>
+            <img id="lightbox-image" class="lightbox-image" alt="" hidden />
+            <p id="lightbox-error" class="lightbox-error" hidden></p>
+          </div>
+          <aside class="lightbox-info" aria-label="照片信息">
+            <p class="lightbox-kicker">旅拍</p>
+            <h2 id="lightbox-title"></h2>
+            <p id="lightbox-meta" class="lightbox-meta"></p>
+            <p id="lightbox-spot" class="lightbox-spot"></p>
+            <p id="lightbox-prompt" class="lightbox-prompt"></p>
+            <p id="lightbox-counter" class="lightbox-counter"></p>
+          </aside>
+        </div>
+      </div>
+
+      <noscript>
+        <div class="state-card state-card-error">此页面需要启用 JavaScript。</div>
+      </noscript>
+    </div>
+    <script type="module" src="./app.js"></script>
+  </body>
+</html>

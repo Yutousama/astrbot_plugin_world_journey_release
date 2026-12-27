@@ -511,7 +511,10 @@ class SidecarBridge:
             if resp.status >= 400:
                 # 工具/动作的业务错误交给调用方展示，不抛成 bridge 故障。
                 if (path.startswith("/api/tools/") and resp.status == 400) or (
-                    path in ("/api/depart", "/api/sync", "/api/photo", "/api/ask", "/api/return-home")
+                    path in (
+                        "/api/depart", "/api/sync", "/api/photo", "/api/ask", "/api/return-home",
+                        "/api/owner-plan/add", "/api/owner-plan/remove",
+                    )
                     and resp.status in (400, 409)
                 ):
                     return data
@@ -548,9 +551,22 @@ class SidecarBridge:
         """回答「出门等点头 / 接邀约」卡片：好 / 不好（面板按钮的聊天替身）。"""
         return await self._request("POST", "/api/ask", body={"ok": bool(ok)})
 
-    async def return_home(self) -> dict[str, Any]:
-        """叫她回来（上游面板「回来」按钮的替身）。"""
-        return await self._request("POST", "/api/return-home", body={})
+    async def return_home(self, mode: str = "instant") -> dict[str, Any]:
+        """叫她回来（上游面板「回来」按钮的替身）。
+
+        必须显式给 mode：上游 returnHomeMode=ask 时，无 mode 的面板调用会写入
+        pendingReturnChoice 却仍立即回家，留下清不掉的旧状态。
+        """
+        return await self._request(
+            "POST", "/api/return-home", body={"mode": "travel" if mode == "travel" else "instant"}
+        )
+
+    async def owner_plan_add(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """共同行程：走上游 now 面板的 ownerPlanAdd（城市/上限校验都在上游）。"""
+        return await self._request("POST", "/api/owner-plan/add", body=payload)
+
+    async def owner_plan_remove(self, plan_id: str) -> dict[str, Any]:
+        return await self._request("POST", "/api/owner-plan/remove", body={"id": str(plan_id)})
 
     async def photo(self) -> dict[str, Any]:
         try:

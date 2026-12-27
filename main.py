@@ -25,7 +25,7 @@ import aiohttp
 from astrbot.api import logger
 from astrbot.api.event import AstrMessageEvent, filter
 from astrbot.api.star import Context, Star, StarTools
-from astrbot.core.agent.tool import FunctionTool
+from astrbot.core.agent.tool import FunctionTool, ToolSet
 from astrbot.core.config.astrbot_config import AstrBotConfig
 from astrbot.core.message.components import Image, Plain
 from astrbot.core.message.message_event_result import MessageChain
@@ -41,7 +41,24 @@ from .access import access_allowed
 from .bridge import BridgeError, RAW_DIR, SidecarBridge, UPDATER
 from .config_map import write_engine_config
 from .diary_view import clock_minutes, parse_write_time, plain_text, read_diary_entries
+from .depart_decision import (
+    DECISION_TIMEOUT_SECONDS,
+    DEPART_DECISION_PROMPT,
+    DEPART_DECISION_SYSTEM_SUFFIX,
+    MAX_DECISION_STEPS,
+    decision_event_key,
+    decision_reply,
+    is_pet_depart_reminder,
+    select_decision_tools,
+)
 from .event_pump import SCENE_HISTORY_LIMIT, EventPump
+from .invite_decision import (
+    DECISION_SYSTEM_SUFFIX,
+    candidate_ids,
+    decision_prompt,
+    is_pool_invite_event,
+    parse_decision,
+)
 from .maintenance import maintain_plugin_storage, seconds_until_maintenance
 from .profile_scope import (
     AccessDecision, ProfileScope, decide_access, event_plugin_allowed,
@@ -50,6 +67,7 @@ from .profile_scope import (
 from .reset import clear_memory_dir, mark_managed
 from .session_policy import SessionPolicy
 from .tool_policy import ADMIN_ONLY_TOOLS, drop_tool_names, tool_needs_admin
+from .upstream_auto import DEFAULT_AUTO_UPDATE_TIME, next_auto_update_at, parse_auto_update_time
 from .upstream_version import downgrade_hint, newest_version, read_pkg_version, version_key
 
 PLUGIN_NAME = "astrbot_plugin_world_journey"
@@ -79,6 +97,10 @@ _FEATURE_MIN_RAW: dict[str, tuple[str, str]] = {
     "mates": ("看她记得的同行的人（/journey_mates）", "1.2.2"),
     # 1.8.0：journey_signpost，在这座城留一句给后来的人（需要碰面服务器）
     "signpost": ("在这座城留一句路标（/journey_signpost …）", "1.8.0"),
+    # 2.15.10：共同行程 ownerPlans（只存意向；通过上游 now 面板方法增删）
+    "owner_plan": ("共同行程（/journey_owner_plan …）", "2.15.10"),
+    # 2.16.0：journey_photo 的 prompt 可口头覆盖取景地点与画面内容
+    "photo_prompt": ("用自然语言指定取景（/journey_photo …）", "2.16.0"),
 }
 
 # 功能 → sidecar /api/health 里 capabilities() 的实测键名（adapter/bridge.ts）。
@@ -95,6 +117,9 @@ _FEATURE_CAP_KEY: dict[str, str] = {
     "eat": "eat",
     "mates": "matesPanel",
     "signpost": "signpost",
+    # ownerPlans 没有独立工具/能力键；空键让 _require_raw 走最低版本兜底。
+    "owner_plan": "",
+    "photo_prompt": "photoPrompt",
 }
 
 # 「哪一顿」的说法。`journey_eat` 的 `time` 认这些，也认钟点；留空 = 上游按她当地时间落在哪一餐。
@@ -118,6 +143,7 @@ class WorldJourneyPlugin(Star):
         self._normalize_image_model()
         self._normalize_image_shape()
         self._normalize_image_compat()
+        self._normalize_depart_mode()
         self.state = self._load_state()
         # AstrBot 可能有多份「配置文件」（abconf），但本插件配置只有一份、sidecar 也只有一个。
         # 因此一个进程只服务一份配置文件（owner）；归属判断全在 profile_scope 里，见 §隔离。
@@ -135,7 +161,10 @@ class WorldJourneyPlugin(Star):
         self._upstream_update_lock = asyncio.Lock()
         self._photo_task: asyncio.Task[None] | None = None
         self._diary_task: asyncio.Task[None] | None = None
+        self._invite_task: asyncio.Task[None] | None = None
+        self._invite_queue: list[dict[str, Any]] = []
         self._storage_task: asyncio.Task[None] | None = None
+        self._auto_update_task: asyncio.Task[None] | None = None
         self._diary_lock = asyncio.Lock()
         self._diary_notify_lock = asyncio.Lock()
         self._diary_next_attempt = 0.0
@@ -143,6 +172,22 @@ class WorldJourneyPlugin(Star):
         self._report_target = ""
         # 上游源码被装回旧版时的提示（/journey_debug 里也显示）。
         self._upstream_hint = ""
+        self._register_config_web()
+
+    def _register_config_web(self) -> None:
+        """在支持 Plugin Views 的 AstrBot 上提供日记、旅拍与设置页面。"""
+        try:
+            from .config_web import register_web_routes
+
+            register_web_routes(self)
+        except Exception as exc:
+            logger.warning("[world-journey] 配置中心 Web 接口注册失败：%s", exc)
+        try:
+            from .content_web import register_content_routes
+
+            register_content_routes(self)
+        except Exception as exc:
+            logger.warning("[world-journey] 日记/旅拍 Web 接口注册失败：%s", exc)
 
     def _normalize_image_model(self) -> None:
         """老版本把「生图模型名」存成单个字符串；列表控件要数组，迁移一次并写回。
@@ -228,6 +273,26 @@ class WorldJourneyPlugin(Star):
         with contextlib.suppress(Exception):
             self._config_obj.save_config()
 
+    def _normalize_depart_mode(self) -> None:
+        """旧「出门等你点头」→ 上游 2.22.0 的三档发车模式（一次性迁移）。
+
+        ask_before_depart=true 的用户原本要点头才出门，迁成 ask_user；旧 false
+        采用上游的新默认 pet_decide（想保持过去的自动发车，请在设置里选 auto）。
+        AstrBot 可能先把新字段的默认 pet_decide 填进 cfg，所以要连同默认值一起判。
+        """
+        if self.cfg.get("ask_before_depart") is not True:
+            return
+        current = str(self.cfg.get("depart_mode") or "").strip()
+        if current in ("", "pet_decide"):
+            self.cfg["depart_mode"] = "ask_user"
+            logger.info(
+                "[world-journey] 旧「出门等你点头」已迁移为「发车模式=出发前先问我」；"
+                "想恢复旧的自动发车请选 auto。"
+            )
+        self.cfg["ask_before_depart"] = False
+        with contextlib.suppress(Exception):
+            self._config_obj.save_config()
+
     # ---------------- 生命周期 ----------------
     async def initialize(self) -> None:
         if not self._enabled:
@@ -286,8 +351,10 @@ class WorldJourneyPlugin(Star):
             with contextlib.suppress(asyncio.CancelledError):
                 await self._storage_task
             self._storage_task = None
+        await self._stop_auto_update_task()
         await self._stop_diary_task()
         await self._cancel_photo_task()
+        await self._stop_invite_task()
         if self.pump is not None:
             await self.pump.stop()
             self.pump = None
@@ -463,6 +530,7 @@ class WorldJourneyPlugin(Star):
                 self._start_diary_task()
             if self._storage_task is None or self._storage_task.done():
                 self._storage_task = asyncio.create_task(self._maintain_storage(), name="world-journey-storage")
+            self._start_auto_update_task()
 
     async def _maintain_storage(self) -> None:
         while True:
@@ -579,6 +647,11 @@ class WorldJourneyPlugin(Star):
         recent = self._recent_reports_block(event)
         if recent:
             parts.append(recent)
+        if not bool(self.cfg.get("auto_accept_invites", True)):
+            parts.append(
+                "主人没有开启「是否自动同意结伴」：看到池子里的找伴邀约只转告，"
+                "不要自行调用 journey_accept；只有主人明确说要搭伴时再处理。"
+            )
         if parts:
             self._append_extra_user_content(req, "\n\n".join(parts))
 
@@ -651,11 +724,20 @@ class WorldJourneyPlugin(Star):
             deliver=self._deliver,
             log=logger,
             # owner / 配置文件可能运行期变化：不要让 pump 拿着启动时的布尔值一直发。
-            enabled=lambda: self._owner_ready() and bool(self.cfg.get("proactive_enabled", False)),
+            enabled=lambda: self._owner_ready() and (
+                bool(self.cfg.get("proactive_enabled", False))
+                or bool(self.cfg.get("auto_accept_invites", True))
+            ),
+            # 自动结伴只看池内提醒、由 LLM 私下决策，不要求主动消息也开着；
+            # 主动消息关闭时事件不进聊天，只交给上面的回调。
+            deliver_enabled=lambda: self._owner_ready() and bool(self.cfg.get("proactive_enabled", False)),
             debounce_seconds=int(self.cfg.get("debounce_seconds", 60) or 60),
             target=target,
             fallback_umo=lambda: "" if self._access_scope() == "target" else str(self.state.get("last_umo") or ""),
             image_factory=self._maybe_report_image if mode in {"always", "probability"} else None,
+            remember_report=self._remember_event_context,
+            on_delivered=self._on_event_delivered,
+            event_handler=self._handle_pet_depart_reminder,
         )
         self.pump.start()
 
@@ -677,6 +759,10 @@ class WorldJourneyPlugin(Star):
         if str(event.get("type") or "") == "journey.photo":
             return None, ""
         if not self._owner_ready():
+            return None, ""
+        # 上游 2.23.1 的旅行生图总闸：壳层的汇报配图同样是旅行生图的一部分，
+        # 不能绕过这个开关继续调生图接口。
+        if self.cfg.get("image_enabled", True) is False:
             return None, ""
         mode = str(self.cfg.get("report_image_mode") or "off").lower()
         if mode == "off":
@@ -1141,17 +1227,297 @@ class WorldJourneyPlugin(Star):
             if ok is False:
                 raise RuntimeError(f"没有找到匹配的平台/会话：{target}")
             sent_image = bool(ok)
-        if text.strip():
-            snippet = text.strip()
-            if len(snippet) > 1200:
-                snippet = snippet[:1200] + "…"
-            limit = self._recent_report_limit()
-            if limit > 0:
-                if not self._recent_reports or self._recent_reports[-1] != snippet:
-                    self._recent_reports.append(snippet)
+        self._remember_report(target, text)
+        return sent_image
+
+    def _remember_report(self, target: str, text: str) -> None:
+        """把已送达的汇报（或更新上下文）记入下次聊天的注入块。"""
+        if not text.strip():
+            return
+        snippet = text.strip()
+        if len(snippet) > 1200:
+            snippet = snippet[:1200] + "…"
+        limit = self._recent_report_limit()
+        if limit > 0:
+            if not self._recent_reports or self._recent_reports[-1] != snippet:
+                self._recent_reports.append(snippet)
                 self._recent_reports = self._recent_reports[-limit:]
             self._report_target = target
-        return sent_image
+
+    async def _remember_event_context(self, target: str, text: str) -> None:
+        """journey.update 只进上下文，不直接发到会话；仍走和投递一致的权限检查。"""
+        if not self._owner_ready() or not self._target_allowed(target):
+            return
+        if not await self.session_policy.allows(target):
+            return
+        self._remember_report(target, text)
+
+    # ---------------- pet_decide：发车提醒交给 LLM 自主决定 ----------------
+    def _depart_event_done(self, key: str) -> bool:
+        done = self.state.get("depart_decision_done")
+        return isinstance(done, list) and key in done
+
+    def _mark_depart_event_done(self, key: str) -> None:
+        done = self.state.get("depart_decision_done")
+        keys = [str(item) for item in done if isinstance(item, str)] if isinstance(done, list) else []
+        if key not in keys:
+            keys.append(key)
+        self.state["depart_decision_done"] = keys[-100:]
+        self._save_state()
+
+    def _depart_mode(self) -> str:
+        """和上游 resolveDepartMode 一致：显式模式优先，老开关只在没写模式时折算。"""
+        mode = str(self.cfg.get("depart_mode") or "").strip()
+        if mode:
+            return mode
+        return "ask_user" if self.cfg.get("ask_before_depart") is True else "pet_decide"
+
+    @staticmethod
+    def _llm_provider_id(provider: Any) -> str:
+        """从已取到的 provider 对象拿回 tool_loop_agent 需要的 id。"""
+        config = getattr(provider, "provider_config", None)
+        if isinstance(config, dict):
+            value = str(config.get("id") or "").strip()
+            if value:
+                return value
+        meta = getattr(provider, "meta", None)
+        if callable(meta):
+            with contextlib.suppress(Exception):
+                value = str(getattr(meta(), "id", "") or "").strip()
+                if value:
+                    return value
+        return ""
+
+    def _make_pet_decide_event(self, target: str) -> AstrMessageEvent:
+        """给工具循环造一个真实 AstrMessageEvent，权限只会在本轮受限工具集里用。
+
+        事件泵里没有用户消息对象，而工具执行器需要 event 来通过本插件的归属、
+        会话规则与管理员门槛。它带的是主动消息 target；role 设为 admin 是因为
+        pet_decide 已经把发车决定权交给模型，并不是把任意管理员工具交给它：
+        本轮只传 depart_decision.DECISION_TOOL_NAMES 里的四个旅行工具。
+        """
+        from astrbot.core.message.components import Plain
+        from astrbot.core.platform.astr_message_event import AstrMessageEvent
+        from astrbot.core.platform.astrbot_message import AstrBotMessage, MessageMember
+        from astrbot.core.platform.message_session import MessageSession
+        from astrbot.core.platform.platform_metadata import PlatformMetadata
+
+        session = MessageSession.from_str(target)
+        message = AstrBotMessage()
+        message.type = session.message_type
+        message.self_id = "astrbot"
+        message.session_id = session.session_id
+        message.message_id = f"world-journey-depart-{int(time.time())}"
+        message.sender = MessageMember(user_id=session.session_id, nickname="System")
+        message.message = [Plain("")]
+        message.message_str = ""
+        message.raw_message = ""
+        meta = PlatformMetadata(
+            name=session.platform_id,
+            description="world-journey internal pet_decide event",
+            id=session.platform_id,
+        )
+        event = AstrMessageEvent("", message, meta, session.session_id)
+        event.session = session
+        event.role = "admin"
+        event.is_wake = True
+        event.is_at_or_wake_command = True
+        event.set_extra("_session_resolved", True)
+        event.set_extra("_role_resolved", True)
+        event.set_extra("world_journey_internal", True)
+        return event
+
+    async def _decide_pet_departure(self, target: str) -> None:
+        """让 LLM 用受限旅行工具自行决定，并把它的最终回话发给主人。"""
+        tools = select_decision_tools(self._tools)
+        names = {tool.name for tool in tools}
+        if "journey_now" not in names or "journey_go_to" not in names:
+            raise RuntimeError("当前上游没有提供发车决策所需的旅行工具（journey_now / journey_go_to）")
+        provider = await self._get_provider()
+        if provider is None:
+            raise RuntimeError("没有可用的 LLM provider")
+        provider_id = self._llm_provider_id(provider)
+        if not provider_id:
+            raise RuntimeError("取不到可用 LLM provider 的 id")
+        try:
+            base_prompt = await self.bridge.prompt()
+        except Exception:
+            base_prompt = ""
+        event = self._make_pet_decide_event(target)
+        response = await asyncio.wait_for(
+            self.context.tool_loop_agent(
+                event=event,
+                chat_provider_id=provider_id,
+                prompt=DEPART_DECISION_PROMPT,
+                tools=ToolSet(tools=tools),
+                system_prompt=f"{base_prompt}\n\n{DEPART_DECISION_SYSTEM_SUFFIX}".strip(),
+                max_steps=MAX_DECISION_STEPS,
+                tool_call_timeout=120,
+            ),
+            timeout=DECISION_TIMEOUT_SECONDS,
+        )
+        text = decision_reply(response)
+        if not text:
+            raise RuntimeError("LLM 处理完发车决策后没有返回给主人的回话")
+        if not self._owner_ready() or not self._target_allowed(target):
+            logger.info("[world-journey] pet_decide：LLM 已处理，但目标已不在归属范围内，跳过发送。")
+            return
+        if not await self.session_policy.allows(target):
+            return
+        await self._deliver(target, text, None)
+
+    async def _handle_pet_depart_reminder(self, event: dict[str, Any], target: str) -> bool:
+        """事件泵接管钩子：pet_decide 提醒不原样发给主人，而是交给 LLM 决策。"""
+        if not is_pet_depart_reminder(event):
+            return False
+        key = decision_event_key(event, target)
+        if not key:
+            return True
+        if self._depart_event_done(key):
+            logger.info("[world-journey] pet_decide：这条发车提醒已处理过，忽略重复事件（%s）。", event.get("key"))
+            return True
+        if self._depart_mode() != "pet_decide":
+            logger.info("[world-journey] 当前发车模式不是 pet_decide，忽略旧提醒（%s）。", event.get("key"))
+            return True
+        if not self._owner_ready() or not self._target_allowed(target):
+            return True
+        if not await self.session_policy.allows(target):
+            return True
+        logger.info("[world-journey] pet_decide：把发车提醒交给 LLM 自行决定（%s）。", event.get("key"))
+        try:
+            await self._decide_pet_departure(target)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            # 不把旧文案当兜底发出去：它会让主人误以为模型仍在等他定目的地。
+            # 不记账，下次同一 key 的提醒（例如更新重启后）还能重试。
+            logger.warning(
+                "[world-journey] pet_decide 自主发车决策失败，本次不发旧提醒；下一次提醒会重试：%s",
+                exc,
+            )
+            return True
+        self._mark_depart_event_done(key)
+        logger.info("[world-journey] pet_decide：LLM 已自行处理发车提醒并回话（%s）。", event.get("key"))
+        return True
+
+    # ---------------- 是否自动同意结伴 ----------------
+    def _invite_event_done(self, key: str) -> bool:
+        done = self.state.get("invite_decision_done")
+        return isinstance(done, list) and key in done
+
+    def _mark_invite_event_done(self, key: str) -> None:
+        done = self.state.get("invite_decision_done")
+        keys = [str(item) for item in done if isinstance(item, str)] if isinstance(done, list) else []
+        if key not in keys:
+            keys.append(key)
+        self.state["invite_decision_done"] = keys[-100:]
+        self._save_state()
+
+    def _on_event_delivered(self, event: dict[str, Any], target: str) -> None:
+        """事件成功后若要自动决定搭伙，排入后台队列（不阻塞事件泵）。"""
+        if not is_pool_invite_event(event):
+            return
+        if not bool(self.cfg.get("auto_accept_invites", True)):
+            return
+        if not self._owner_ready():
+            return
+        key = str(event.get("key") or "").strip()
+        if not key or self._invite_event_done(key):
+            return
+        if any(str(item.get("key") or "") == key for item in self._invite_queue):
+            return
+        self._invite_queue.append(dict(event))
+        if self._invite_task is None or self._invite_task.done():
+            self._invite_task = asyncio.create_task(self._invite_worker())
+
+    async def _invite_worker(self) -> None:
+        try:
+            while self._invite_queue:
+                event = self._invite_queue.pop(0)
+                try:
+                    await self._auto_decide_invite(event)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    logger.warning("[world-journey] 自动结伴决策失败：%s", exc)
+        finally:
+            if not self._invite_queue and self._invite_task is asyncio.current_task():
+                self._invite_task = None
+
+    async def _stop_invite_task(self) -> None:
+        task = self._invite_task
+        self._invite_task = None
+        self._invite_queue.clear()
+        if task is not None and not task.done():
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await task
+
+    async def _auto_decide_invite(self, event: dict[str, Any]) -> None:
+        """池内找伴提醒 → LLM 决策 → 仅对合法候选调 upstream journey_accept。"""
+        key = str(event.get("key") or "").strip()
+        if not key or self._invite_event_done(key):
+            return
+        # 先记账：同一事件重放（重启/at-least-once）不重复烧模型。
+        self._mark_invite_event_done(key)
+        if not bool(self.cfg.get("auto_accept_invites", True)):
+            return
+        if not self._owner_ready():
+            return
+        try:
+            listing = await self.bridge.call_tool("journey_accept", {})
+        except Exception as exc:
+            logger.warning("[world-journey] 自动结伴：读池内候选失败：%s", exc)
+            return
+        if listing.get("isError"):
+            logger.info("[world-journey] 自动结伴：本轮没有可看的候选（%s）", str(listing.get("text") or "")[:160])
+            return
+        listing_text = str(listing.get("text") or "")
+        valid_ids = candidate_ids(listing_text)
+        if not valid_ids:
+            logger.info("[world-journey] 自动结伴：本轮候选列表里没有可接的 id，跳过")
+            return
+        try:
+            provider = await self._get_provider()
+        except Exception as exc:
+            logger.warning("[world-journey] 自动结伴：LLM 不可用：%s", exc)
+            return
+        if provider is None:
+            logger.warning("[world-journey] 自动结伴：没有可用的 LLM provider，跳过")
+            return
+        try:
+            base_prompt = await self.bridge.prompt()
+        except Exception:
+            base_prompt = ""
+        session_id = f"world_journey_invite_{re.sub(r'[^A-Za-z0-9_-]', '_', key)[:100]}"
+        try:
+            response = await asyncio.wait_for(
+                provider.text_chat(
+                    prompt=decision_prompt(str(event.get("text") or ""), listing_text),
+                    system_prompt=f"{base_prompt}\n\n{DECISION_SYSTEM_SUFFIX}".strip(),
+                    session_id=session_id,
+                ),
+                timeout=90,
+            )
+        except Exception as exc:
+            logger.warning("[world-journey] 自动结伴：LLM 决策失败，本次不接：%s", exc)
+            return
+        if not bool(self.cfg.get("auto_accept_invites", True)) or not self._owner_ready():
+            return
+        raw = str(getattr(response, "completion_text", "") or "")
+        chosen = parse_decision(raw, valid_ids)
+        if not chosen:
+            logger.info("[world-journey] 自动结伴：LLM 决定不接（或回复不合法），跳过")
+            return
+        try:
+            result = await self.bridge.call_tool("journey_accept", {"id": chosen})
+        except Exception as exc:
+            logger.warning("[world-journey] 自动结伴：接受邀约失败：%s", exc)
+            return
+        if result.get("isError"):
+            logger.warning("[world-journey] 自动结伴：上游拒绝接这条邀约：%s", str(result.get("text") or "")[:200])
+            return
+        logger.info("[world-journey] 自动结伴：已接下一条约伴邀请（%s）", chosen)
 
     @staticmethod
     def _split_text(text: str, size: int = 1500) -> list[str]:
@@ -1276,6 +1642,7 @@ class WorldJourneyPlugin(Star):
         "yes": "journey_yes",
         "no": "journey_no",
         "back": "journey_back",
+        "owner_plan": "journey_owner_plan",
         "photo": "journey_photo",
         "eat": "journey_eat",
         "signpost": "journey_signpost",
@@ -1329,9 +1696,10 @@ class WorldJourneyPlugin(Star):
             "/journey_depart（别名 /让她出发；/jy depart）　手动让她出发 [管理员]",
             "/journey_yes（别名 /点头；/jy yes）　答应她正在等的那张卡片（出门/接邀约）[管理员]",
             "/journey_no（别名 /摇头；/jy no）　这次先不 [管理员]",
-            "/journey_back（别名 /叫她回来；/jy back）　这一趟不等了，让她回家 [管理员]",
+            "/journey_back [travel|instant]（别名 /叫她回来；/jy back …）　这一趟不等了，让她回家；"
+            "不传按「回家方式」配置，ask 时先让你选 [管理员]",
             "/journey_photo [题材|画面]（别名 /旅行照片；/jy photo …）　现在拍一张，出图后自动发；"
-            "题材如 晚饭/街景/星空/节日/特写，认不出题材就整句当「画面里有什么」交给她（≤60 字）",
+            "题材如 晚饭/街景/星空/节日/特写，认不出题材就整句当取景/画面要求交给她（上游 2.16+ 支持 ≤300 字 prompt）",
             "/journey_diary [7|2026-11|2026-11-02]（/jy diary …）　读最近几天 / 某个月 / 某一天日记",
             "/journey_note [all|N]（别名 /旅行笔记；/jy note …）　读全部或最近 N 篇日记（默认 1）",
             "/journey_stats（别名 /旅行统计；/jy stats）　走了多少天、去过多少城、日记存在哪",
@@ -1339,6 +1707,8 @@ class WorldJourneyPlugin(Star):
             "/journey_eat 火锅 [晚饭|12:30]（别名 /去吃；/jy eat …）　特意去吃某一样：真改今天那一格，并去查真店名 [管理员]",
             "/journey_signpost 一句话（别名 /留路标；/jy signpost …）　在这座城留一句给后来的人（≤40 字，需配碰面服务器）[管理员]",
             "/journey_mates（别名 /路上的人；/jy mates）　她记得的同行过的桌宠：走过几次、上次哪天、她写的那句印象",
+            "/journey_owner_plan [list|add|remove]（别名 /共同行程；/jy owner_plan …）　查看、添加或删除「一起商量好的行程」；"
+            "add <城市> <天数> [想做的事] [| 备注] [管理员]",
             "/journey_sync（/jy sync）　把她的钟拉回真实时间",
             "/journey_debug（/jy debug）　诊断：版本、sidecar、数据目录 [管理员]",
             "/journey_reset confirm（/jy reset confirm）　重置旅行数据 [管理员]",
@@ -1409,7 +1779,7 @@ class WorldJourneyPlugin(Star):
 
     @filter.command("journey_back", alias={"叫她回来"})
     async def journey_back(self, event: AstrMessageEvent):
-        """不等了，让她结束这一趟回家（需要控制权限）。"""
+        """让她回家；mode 可传 travel（真实在途）或 instant（立刻飞回）。"""
         if not self._access_ok(event):
             self._deny_access(event)
             return
@@ -1426,12 +1796,132 @@ class WorldJourneyPlugin(Star):
         if block:
             yield event.plain_result(block)
             return
+        arg = self._command_arg(event).strip().lower()
+        if arg not in ("", "travel", "instant"):
+            yield event.plain_result("用法：/journey_back [travel|instant]；travel=真实在途回家，instant=立刻飞回。")
+            return
+        mode = arg or str(self.cfg.get("return_home_mode") or "ask").strip().lower()
+        if mode == "ask":
+            yield event.plain_result(
+                "现在怎么回家？发 /journey_back travel（真实在途走回去）或 /journey_back instant（立刻飞回）。"
+                "\n也可以在插件设置里把「回家方式」改成 travel 或 instant。"
+            )
+            return
         try:
-            result = await self.bridge.return_home()
+            result = await self.bridge.return_home(mode)
         except Exception as exc:
             yield event.plain_result(f"没叫回来：{exc}")
             return
         yield event.plain_result(str(result.get("text") or result.get("reason") or "叫她回来了。"))
+
+    @staticmethod
+    def _render_owner_plans(plans: Any) -> str:
+        rows = plans if isinstance(plans, list) else []
+        if not rows:
+            return "一起商量好的行程还是空的。用 /journey_owner_plan add <城市> <天数> [想做的事] 添加。"
+        lines = ["一起商量好的行程（是意向，不是待办清单）："]
+        for idx, item in enumerate(rows, 1):
+            if not isinstance(item, dict):
+                continue
+            bits = [str(item.get("cityName") or "？"), f"待 {int(item.get('days') or 0)} 天"]
+            if str(item.get("spot") or "").strip():
+                bits.append(f"想做：{item['spot']}")
+            if str(item.get("note") or "").strip():
+                bits.append(f"备注：{item['note']}")
+            source = "他定的" if item.get("source") == "owner" else "一起定的"
+            lines.append(f"{idx}. {'，'.join(bits)}（{source}）")
+        return "\n".join(lines)
+
+    @filter.command("journey_owner_plan", alias={"共同行程"})
+    async def journey_owner_plan(self, event: AstrMessageEvent):
+        """查看/增删「一起商量好的行程」：list | add <城市> <天数> [想做的事] [| 备注] | remove <序号>。"""
+        if not self._access_ok(event):
+            self._deny_access(event)
+            return
+        if not self._can_control(event):
+            yield event.plain_result("这个操作需要管理员；可以在插件配置里关掉 admin_only_controls。")
+            return
+        try:
+            await self._ensure_ready()
+            block = await self._require_raw("owner_plan")
+        except Exception as exc:
+            yield event.plain_result(f"共同行程暂时打不开：{exc}")
+            return
+        if block:
+            yield event.plain_result(block)
+            return
+        arg = self._command_arg(event).strip()
+        sub, _, rest = arg.partition(" ")
+        sub = sub.lower() or "list"
+        rest = rest.strip()
+        try:
+            if sub in ("list", "ls"):
+                snap = await self.bridge.status()
+                yield event.plain_result(self._render_owner_plans(snap.get("ownerPlans")))
+                return
+            if sub == "add":
+                parts = rest.split(None, 2)
+                if len(parts) < 2:
+                    yield event.plain_result(
+                        "用法：/journey_owner_plan add <城市> <天数> [想做的事] [| 备注]"
+                        "\n例如：/journey_owner_plan add 成都 3 看熊猫 | 想吃火锅"
+                    )
+                    return
+                try:
+                    days = int(parts[1])
+                except (TypeError, ValueError):
+                    yield event.plain_result("天数要填整数，例如：/journey_owner_plan add 成都 3 看熊猫")
+                    return
+                if days < 0:
+                    yield event.plain_result("天数不能是负数。")
+                    return
+                tail = parts[2] if len(parts) > 2 else ""
+                spot, _, note = tail.partition("|")
+                result = await self.bridge.owner_plan_add({
+                    "city": parts[0],
+                    "days": days,
+                    "spot": spot.strip(),
+                    "note": note.strip(),
+                    "source": "both",
+                })
+                if not result.get("ok"):
+                    yield event.plain_result(f"没加进去：{result.get('reason') or result.get('error') or '上游拒绝了'}")
+                    return
+                yield event.plain_result(
+                    f"已加入共同行程：{parts[0]}，待 {days} 天。\n"
+                    + self._render_owner_plans((result.get("snapshot") or {}).get("ownerPlans"))
+                )
+                return
+            if sub in ("remove", "rm", "del", "delete"):
+                if not rest:
+                    yield event.plain_result("用法：/journey_owner_plan remove <序号>（先用 list 查看序号）")
+                    return
+                snap = await self.bridge.status()
+                rows = snap.get("ownerPlans") if isinstance(snap.get("ownerPlans"), list) else []
+                target_id = ""
+                if rest.isdigit():
+                    idx = int(rest) - 1
+                    if 0 <= idx < len(rows) and isinstance(rows[idx], dict):
+                        target_id = str(rows[idx].get("id") or "")
+                else:
+                    target_id = str(next((r.get("id") for r in rows
+                                            if isinstance(r, dict) and r.get("id") == rest), "") or "")
+                if not target_id:
+                    yield event.plain_result(f"没有序号/编号为「{rest}」的共同行程，先用 /journey_owner_plan list 看一下。")
+                    return
+                result = await self.bridge.owner_plan_remove(target_id)
+                if not result.get("ok"):
+                    yield event.plain_result(f"没删掉：{result.get('reason') or result.get('error') or '上游拒绝了'}")
+                    return
+                yield event.plain_result(
+                    "已删除。\n" + self._render_owner_plans((result.get("snapshot") or {}).get("ownerPlans"))
+                )
+                return
+            yield event.plain_result(
+                "用法：/journey_owner_plan [list | add <城市> <天数> [想做的事] [| 备注] | remove <序号>]"
+            )
+        except Exception as exc:
+            yield event.plain_result(f"共同行程操作失败：{exc}")
 
     # 上游 0.8.5 的六档拍照题材（subject）。顺序即优先级：越具体越靠前 ——
     # 「菜单」含「菜」、必须先归 detail，不能被 food 抢走；「地面」的「面」同理。
@@ -1488,21 +1978,23 @@ class WorldJourneyPlugin(Star):
                     yield event.plain_result(block)
                     return
             else:
-                # 认不出题材时不再回一句「不认识」就完事：上游 1.0.9 起 `journey_photo`
-                # 有 `describe` —— **她自己写画面里有什么**（≤60 字）。用户说「路灯下蹲着
-                # 一只猫」要的从来不是六个枚举之一，硬套题材反而把话头掐了。
-                # 上游 1.6.18 还要求这一句写英文（模型认得更准），但中文照样出图，
-                # 所以这里原样传，不替用户翻译、也不编内容。
-                describe = arg[:60]
-                block = await self._require_raw("photo_describe")
-                if block:
-                    # 旧上游没有 describe：退回原来的说法，告诉他只认这六档题材。
-                    yield event.plain_result(
-                        f"认不出「{arg}」是哪种题材。可以试：/journey_photo 晚饭（吃的）、"
-                        "街景、星空 / 日出、节日 / 雪景、特写 / 车票，或不带参数拍脚下。"
-                    )
-                    return
-                tool_args = {"describe": describe}
+                # 认不出题材时不再回一句「不认识」就完事。上游 2.16.0 起完整
+                # prompt 可以口头覆盖取景地点与画面内容（≤300 字）；旧上游退回
+                # 1.0.9 的 describe（≤60 字），两种情况都原样传，不替用户翻译。
+                block = await self._require_raw("photo_prompt")
+                if not block:
+                    tool_args = {"prompt": arg[:300]}
+                else:
+                    describe = arg[:60]
+                    block = await self._require_raw("photo_describe")
+                    if block:
+                        # 旧上游既没有 prompt 也没有 describe：退回六档题材提示。
+                        yield event.plain_result(
+                            f"认不出「{arg}」是哪种题材。可以试：/journey_photo 晚饭（吃的）、"
+                            "街景、星空 / 日出、节日 / 雪景、特写 / 车票，或不带参数拍脚下。"
+                        )
+                        return
+                    tool_args = {"describe": describe}
         if self._photo_task is not None and not self._photo_task.done():
             yield event.plain_result("上一张还在拍，等出图或超时后再试。")
             return
@@ -1879,6 +2371,11 @@ class WorldJourneyPlugin(Star):
             f"最后 seq：{self.state.get('last_seq', 0)}",
             f"最后会话：{self.state.get('last_umo') or '（无）'}",
             f"主动消息：{'开' if self.cfg.get('proactive_enabled') else '关'}",
+            f"自动更新上游：{'开' if bool(self.cfg.get('auto_update_upstream', False)) else '关'}"
+            f"（{self.cfg.get('auto_update_upstream_time') or '（未设置）'}，主机本地时间；"
+            f"上次尝试 {self.state.get('auto_update_attempt_date') or '无'}；"
+            f"上次结果 {self.state.get('auto_update_last_result') or '无'}；"
+            f"任务{'运行中' if self._auto_update_task is not None and not self._auto_update_task.done() else '未运行'}）",
             f"生图画风：背景={self.cfg.get('image_background_style') or '真实摄影'}；人物={self.cfg.get('image_character_style') or '动漫画风'}",
             f"生图形状：{self.cfg.get('image_shape') or 'auto（固定，面板已去掉这一项）'}"
             "（按模型名认：含 grok/imagine→grok、gpt-image/dall-e→openai；"
@@ -2130,6 +2627,125 @@ class WorldJourneyPlugin(Star):
         if len(chunk) > self._CHANGELOG_MAX:
             chunk = chunk[: self._CHANGELOG_MAX].rstrip() + "\n…（中间省略；全文见 raw/CHANGELOG.md）"
         return chunk
+
+    # ---------------- 自动更新上游 ----------------
+    def _start_auto_update_task(self) -> None:
+        """仅当新开关打开时启动每日巡检；手动 allow_upstream_update 不参与控制。"""
+        if not bool(self.cfg.get("auto_update_upstream", False)):
+            return
+        if self._auto_update_task is None or self._auto_update_task.done():
+            self._auto_update_task = asyncio.create_task(
+                self._auto_update_upstream_loop(),
+                name="world-journey-auto-upstream-update",
+            )
+
+    async def _stop_auto_update_task(self) -> None:
+        task = self._auto_update_task
+        self._auto_update_task = None
+        if task is not None and not task.done():
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
+
+    async def _auto_update_upstream_loop(self) -> None:
+        """主机本地时间到点后尝试一次 latest；每天最多真正尝试一次。
+
+        启动时已经过了今天的时刻不会补跑（下一次是明天）；睡眠/卡顿导致醒来时
+        已过点时补一次。时间格式无效只告警，不执行更新。
+        """
+        last_warned_value: str | None = None
+        while True:
+            try:
+                if not bool(self.cfg.get("auto_update_upstream", False)):
+                    await asyncio.sleep(30)
+                    continue
+                raw_time = str(
+                    self.cfg.get("auto_update_upstream_time", DEFAULT_AUTO_UPDATE_TIME) or ""
+                )
+                target = parse_auto_update_time(raw_time)
+                if target is None:
+                    if raw_time != last_warned_value:
+                        logger.warning(
+                            "[world-journey] 自动更新上游已开启，但 auto_update_upstream_time=%r "
+                            "不是 HH:MM；不会调度。",
+                            raw_time,
+                        )
+                        last_warned_value = raw_time
+                    await asyncio.sleep(60)
+                    continue
+                last_warned_value = None
+                now = datetime.now()
+                next_at = next_auto_update_at(now, raw_time)
+                if next_at is None:
+                    await asyncio.sleep(60)
+                    continue
+                wait = (next_at - now).total_seconds()
+                # 长等待按小时分段，时钟跳变或内存里的配置变化能及时重新计算。
+                await asyncio.sleep(max(1.0, min(wait, 3600.0)))
+                current = datetime.now()
+                if current < next_at:
+                    continue
+                if not bool(self.cfg.get("auto_update_upstream", False)):
+                    continue
+                if not self._owner_ready():
+                    continue
+                if parse_auto_update_time(
+                    str(
+                        self.cfg.get(
+                            "auto_update_upstream_time", DEFAULT_AUTO_UPDATE_TIME
+                        )
+                        or ""
+                    )
+                ) != target:
+                    continue
+                date_key = next_at.date().isoformat()
+                if str(self.state.get("auto_update_attempt_date") or "") == date_key:
+                    continue
+                # 先记下日期再尝试：失败也在下一天前不再反复打扰 npm。
+                self.state["auto_update_attempt_date"] = date_key
+                self._save_state()
+                await self._auto_update_upstream_once()
+            except asyncio.CancelledError:
+                return
+            except Exception as exc:
+                logger.warning("[world-journey] 自动更新上游巡检异常：%s", exc)
+                await asyncio.sleep(60)
+
+    async def _auto_update_upstream_once(self) -> None:
+        logger.info(
+            "[world-journey] 自动更新上游：开始尝试 latest（主机本地时间 %s）。",
+            datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        )
+        try:
+            result = await self._update_upstream("latest")
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            self.state["auto_update_last_result"] = f"失败：{str(exc)[:300]}"
+            self._save_state()
+            logger.warning(
+                "[world-journey] 自动更新上游失败：%s%s",
+                exc,
+                self._loader_hint(str(exc)),
+            )
+            return
+        if result.get("upToDate"):
+            self.state["auto_update_last_result"] = f"已是最新：{result.get('version') or '?'}"
+            self._save_state()
+            logger.info(
+                "[world-journey] 自动更新上游：已是最新 %s，未重启 sidecar。",
+                result.get("version") or "?",
+            )
+            return
+        self.state["auto_update_last_result"] = (
+            f"已更新：{result.get('oldVersion') or '无'} → {result.get('version') or '?'}"
+        )
+        self._save_state()
+        logger.info(
+            "[world-journey] 自动更新上游完成：%s → %s，已重新加载工具。",
+            result.get("oldVersion") or "无",
+            result.get("version") or "?",
+        )
 
     # ---------------- 上游更新 ----------------
     async def _update_upstream(self, version: str) -> dict[str, Any]:
@@ -2573,11 +3189,25 @@ class WorldJourneyPlugin(Star):
                         if isinstance(raw.get("delivered_scene_images"), list) else [],
                         "diary_written_date": str(raw.get("diary_written_date") or ""),
                         "diary_notified_date": str(raw.get("diary_notified_date") or ""),
+                        "auto_update_attempt_date": str(raw.get("auto_update_attempt_date") or ""),
+                        "auto_update_last_result": str(raw.get("auto_update_last_result") or ""),
                         "owner_profile": str(raw.get("owner_profile") or ""),
+                        "depart_decision_done": [
+                            str(item) for item in raw.get("depart_decision_done", [])[-100:]
+                            if isinstance(item, str)
+                        ] if isinstance(raw.get("depart_decision_done"), list) else [],
+                        "invite_decision_done": [
+                            str(item) for item in raw.get("invite_decision_done", [])[-100:]
+                            if isinstance(item, str)
+                        ] if isinstance(raw.get("invite_decision_done"), list) else [],
                     }
         except Exception:
             pass
-        return {"last_seq": 0, "last_umo": "", "last_umo_owner": "", "event_log_id": "", "owner_profile": ""}
+        return {
+            "last_seq": 0, "last_umo": "", "last_umo_owner": "", "event_log_id": "",
+            "owner_profile": "", "invite_decision_done": [], "auto_update_attempt_date": "",
+            "auto_update_last_result": "", "depart_decision_done": [],
+        }
 
     def _save_state(self) -> None:
         try:

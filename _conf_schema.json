@@ -15,7 +15,7 @@
     "type": "string",
     "default": "",
     "_special": "select_provider",
-    "hint": "从 AstrBot 已配置的对话模型中选择，当前用于自动写日记。留空跟随目标会话，没有可用会话时由 AstrBot 默认选择。指定的模型不可用时只重试，不换模型。不影响日常聊天和生图。"
+    "hint": "从 AstrBot 已配置的对话模型中选择，当前用于自动写日记、pet_decide 自主发车和「是否自动同意结伴」的决策。留空跟随目标会话，没有可用会话时由 AstrBot 默认选择。指定的模型不可用时只重试，不换模型。不影响日常聊天和生图。"
   },
   "home_city": {
     "description": "【旅行】从哪儿出发",
@@ -47,11 +47,105 @@
     "default": 26,
     "hint": "到点强制回家。按周算：1 周 = 7 天，想试三五天的短途也配得上（旧版按月，配置会自动换算成周）。"
   },
-  "ask_before_depart": {
-    "description": "【旅行】出门等你点头",
+  "depart_mode": {
+    "description": "【旅行】发车模式",
+    "type": "string",
+    "default": "pet_decide",
+    "options": ["pet_decide", "ask_user", "auto"],
+    "hint": "pet_decide = 由鱼自主决定（默认）：休整期满后把发车决定交给 LLM，由它自己决定出发、回家或再留一阵；决定出发时会调用旅行工具购票上路，并把决定告诉你，不再反问你想去哪。ask_user = 出发前先问我（点头卡片，发 /journey_yes 或 /journey_no）；auto = 按天自动发车（旧模式）。旧「出门等你点头」打开时会自动迁成 ask_user；关闭的采用上游新默认 pet_decide，想恢复旧自动发车请选 auto。pet_decide 需要打开【主动消息】；LLM 不可用或处理失败时只记日志，不出发，也不发送旧提醒。"
+  },
+  "return_home_mode": {
+    "description": "【旅行】回家方式",
+    "type": "string",
+    "default": "ask",
+    "options": ["ask", "travel", "instant"],
+    "hint": "ask = 先问用户选真实在途（travel）还是立刻飞回（instant）；travel = 默认走真实路程；instant = 默认立刻到家。控制模型调 journey_return_home 的默认；手动 /journey_back 不传参数时也按它走，ask 时会提示你用 /journey_back travel 或 /journey_back instant 选择。"
+  },
+  "auto_accept_invites": {
+    "description": "【旅行】是否自动同意结伴",
+    "type": "bool",
+    "default": true,
+    "hint": "默认开启，可取消勾选。勾选后，收到池子里别人找伴的提醒时，由 LLM 根据当前行程、预算和意愿自主决定是否用 journey_accept 应约，并自动接下它选中的那一条；拒绝、超时或模型不可用都不接、也不刷重试。需要配置 meet_url。开着【主动消息】时提醒会先发到目标会话；关着时也会在后台静默决策，不推送到聊天。使用【基本】插件使用的 LLM 模型（留空跟随会话）；关闭时只提示，不后台决策、不自动接受，你明确要求时才可手动接。"
+  },
+  "spot_scheduling_mode": {
+    "description": "【旅行】白天景点排布模式",
+    "type": "string",
+    "default": "free",
+    "options": ["free", "auto"],
+    "hint": "free（默认）= 只排作息骨架，白天景点由鱼看候选池用 journey_set_slot 自己排；auto = 按城市景点库自动排满（旧行为）。"
+  },
+  "weekday_spot_mode": {
+    "description": "【旅行】工作日白天景点策略",
+    "type": "string",
+    "default": "normal",
+    "options": ["normal", "casual", "meals_only"],
+    "hint": "normal = 正常排地标；casual = 闲逛不占核心景点名额；meals_only = 工作日只排三餐与夜宿。"
+  },
+  "wait_mode": {
+    "description": "【旅行】等你模式",
     "type": "bool",
     "default": false,
-    "hint": "打开后她不会自己走，也不会自己应别人的邀约；会在会话里发一张「点头卡片」等你回 /journey_yes（或 /jy yes），不想去就 /journey_no。"
+    "hint": "默认按世界日历算停留天数。打开后按你实际在线陪过的有效日计算，达标后先预告次日离开，适合不定时上线的人。"
+  },
+  "wait_day_min_minutes": {
+    "description": "【旅行】等你模式的有效陪伴日门槛（分钟）",
+    "type": "int",
+    "default": 60,
+    "hint": "仅打开「等你模式」后生效：一个自然日累计在线满多少分钟算陪过一天。"
+  },
+  "willingness_enabled": {
+    "description": "【旅行】按旅费分档决定愿不愿意出门",
+    "type": "bool",
+    "default": true,
+    "hint": "打开且「记花销」开启、预算 > 0 时，会根据可用旅费判断能去多远、待几天；关闭或预算为 0 不限制。"
+  },
+  "will_stay_floor": {
+    "description": "【旅行】旅费意愿·宅家档下限（元）",
+    "type": "int",
+    "default": 1000,
+    "hint": "可用旅费低于这个数时基本不出门；0 = 关闭分档。"
+  },
+  "will_short": {
+    "description": "【旅行】旅费意愿·短途档下限（元）",
+    "type": "int",
+    "default": 3000
+  },
+  "will_long": {
+    "description": "【旅行】旅费意愿·长途档下限（元）",
+    "type": "int",
+    "default": 6000
+  },
+  "will_far": {
+    "description": "【旅行】旅费意愿·远行档下限（元）",
+    "type": "int",
+    "default": 12000
+  },
+  "wake_hour": {
+    "description": "【旅行】起床时间（当地小时）",
+    "type": "float",
+    "default": 7.0,
+    "hint": "支持 0.5 小时步长，上游会把时间顺序自动顺延，避免三餐倒挂；默认 7。"
+  },
+  "sleep_hour": {
+    "description": "【旅行】睡觉时间（当地小时）",
+    "type": "float",
+    "default": 23.0,
+    "hint": "默认 23；24–26 表示次日 00:00–02:00，上游会自动折算。"
+  },
+  "breakfast_hour": {
+    "description": "【旅行】早饭时间（当地小时）",
+    "type": "float",
+    "default": 7.5
+  },
+  "lunch_hour": {
+    "description": "【旅行】午饭时间（当地小时）",
+    "type": "float",
+    "default": 12.5
+  },
+  "dinner_hour": {
+    "description": "【旅行】晚饭时间（当地小时）",
+    "type": "float",
+    "default": 18.5
   },
   "with_user": {
     "description": "【旅行】叙事上让你同行",
@@ -82,6 +176,12 @@
     "default": "",
     "hint": "填了她在同城能看到别的桌宠（作者公共池：https://cooppetsjourney.top），到站会提一句这一带还有谁、可以约着一起走。留空＝照常旅行，只是永远一个人。可见的是宠物名/城市/时段，24 小时过期，只能看不能聊。填上之后还会顺带开启：到站写足迹、`/journey_signpost` 留路标、`/journey_mates` 看同行过的人。"
   },
+  "hub_url": {
+    "description": "【旅行】Hub 总服地址",
+    "type": "string",
+    "default": "",
+    "hint": "新版 Hub 总服地址，优先于「碰面服务器地址」；留空且 meet_url 填的是旧公共池地址时，上游会自动迁到公共 Hub。自建碰面服务器继续填 meet_url，不受影响。"
+  },
   "pet_name": {
     "description": "【旅行】她的名字（别人看到的宠物名）",
     "type": "string",
@@ -94,6 +194,12 @@
     "default": "",
     "secret": true,
     "hint": "留空自动用 Open-Meteo；填了天气更准，也能查真酒店名。"
+  },
+  "footprint_map_base_url": {
+    "description": "【旅行】足迹瓦片地图地址",
+    "type": "string",
+    "default": "",
+    "hint": "可选。填写自建或兼容的 MapLibre 瓦片服务基础地址（例如 https://map.example.com），开启足迹页全球平铺地图与分级高亮；留空或加载失败时自动使用内置 3D 地球视图。"
   },
   "diary_write_time": {
     "description": "【日记】自动写日记时间",
@@ -168,11 +274,18 @@
     "default": "动漫画风",
     "hint": "只控制出镜人物（单人和合照），不会套到背景或空镜。留空恢复默认；none = 不指定。适用于云端拍照和汇报配图。"
   },
-  "image_minimal": {
-    "description": "【生图】极简提示词",
+  "image_minimal": {"type": "bool", "default": false, "invisible": true},
+  "image_enabled": {
+    "description": "【生图】启用旅行拍照",
     "type": "bool",
-    "default": false,
-    "hint": "决定发给画图模型的那段画面描述写多长。关着＝把知道的都写上：城市、真景点、光线、天气、体感，一整段。打开＝只写「哪儿 ＋ 哪个景点 ＋ 什么时候」，后面的地理细节和气候句全砍掉。什么时候开：模型本来就认得这地方，长描述反而把它带跑（写了「丹霞山红色砂砾岩」它画成沙漠）。什么时候没用：抬头拍天、在路上拍窗外，那两种本来就不带这段描述。跟「画面风格」互不影响：风格照发，砍的只是地理与气候那部分。"
+    "default": true,
+    "hint": "关闭后上游的自动拍照、/journey_photo 和主动汇报配图都停用（主动汇报配图由壳层生成，也会被这里一起关掉）。与【自拍】的「必须含自拍」是两个开关。"
+  },
+  "offline_backfill_photo": {
+    "description": "【生图】离线错过白天景点时自动补拍",
+    "type": "bool",
+    "default": true,
+    "hint": "上游默认开启：长时间停机错过当天白天景点时，开机后可能自动补拍一张，会调用生图接口。不想产生这笔自动出图可关掉。"
   },
   "image_size": {
     "description": "【生图】出图尺寸",
@@ -247,7 +360,7 @@
     "description": "【自拍】生图必须含自拍",
     "type": "bool",
     "default": false,
-    "hint": "开启后所有照片改走自拍套壳：需要参考图；没有参考图时照片会失败，而不是退回空镜。"
+    "hint": "适用于云端拍照和主动汇报配图。关闭时拍空镜；开启后独行拍单人，有已会合且仍在场的同行者时拍合照。明确要求单人或空镜时不强制合照。"
   },
   "selfie_reference": {
     "description": "【自拍】参考图",
@@ -274,7 +387,7 @@
     "hint": "开启后过大的本地角色及同行者参考图会按接口压缩（通常 600KB / 最长边 1024，万相和 Qwen-Image 更严格），不改原图。关闭只跳过预压缩；合成的拼图仍有独立的大小限制。"
   },
   "partner_reference": {
-    "description": "【自拍】同行者参考图",
+    "description": "【自拍】同行者参考图集",
     "type": "file",
     "default": [],
     "file_types": [
@@ -283,13 +396,13 @@
       "jpeg",
       "webp"
     ],
-    "hint": "可上传多张同行者的照片，仅在 LLM 明确请求两人同框时使用。拼图模式使用第一张可用的角色图和第一张可用的同行者图。"
+    "hint": "可上传多张。开启自拍且有已会合的同行者时，从图集中按本次同行记录伪随机抽选一张，不按名字匹配。图集不变时，同一段同行固定使用该图，不会每次拍照重抽；下一段同行重新抽选，可能抽到同一张。抽中的图不可用时不重抽，改用主角形象画两位角色。"
   },
   "partner_reference_collage": {
     "description": "【自拍】双人参考图合成拼图",
     "type": "bool",
     "default": true,
-    "hint": "两人同框依赖参考图时，默认在本地将角色（上）和同行者（下）合成一张参考图。关闭后仅支持可分别接收两人的参考图的接口发送双人参考。"
+    "hint": "合照时，默认把第一张可用的主角图和随机抽中的同行者图在本地上下合成一张参考图；拼接顺序不限制成图站位。关闭后，支持双图的接口分别接收两张参考图；不支持时改用主角形象画两位角色。"
   },
   "selfie_subject": {
     "description": "【自拍】主体称呼",
@@ -396,7 +509,19 @@
     "description": "【上游更新】允许从 npm 更新上游源码",
     "type": "bool",
     "default": false,
-    "hint": "打开后 /journey_update 会从 npm 下载 tarball 覆盖插件目录下的 raw/（sha512 校验，预检失败不切换，切换失败自动回滚，只有管理员能执行），等于允许运行时替换代码；确认信任上游来源再开。新版上游若需要完整转译器，会提示管理员执行 /journey_update_tsx 按需下载。"
+    "hint": "打开后 /journey_update 会从 npm 下载 tarball 覆盖插件目录下的 raw/（sha512 校验，预检失败不切换，切换失败自动回滚，只有管理员能执行），等于允许运行时替换代码；确认信任上游来源再开。新版上游若需要完整转译器，会提示管理员执行 /journey_update_tsx 按需下载。这个开关只控制手动 /journey_update；自动更新由下面的「自动更新上游源码」单独控制。"
+  },
+  "auto_update_upstream": {
+    "description": "【上游更新】自动更新上游源码",
+    "type": "bool",
+    "default": false,
+    "hint": "默认关闭。打开后每天在 AstrBot 主机本地时间的设定时刻，尝试从 npm 更新上游源码（latest）；已是最新则不动，成功后短暂重启 sidecar，失败只写日志、下一天再试。这个开关单独授权自动更新，不要求打开上面的「允许从 npm 更新上游源码」（那只管手动 /journey_update）；需要完整转译器时仍然不会自动下载，由管理员手动执行 /journey_update_tsx。"
+  },
+  "auto_update_upstream_time": {
+    "description": "【上游更新】自动更新时间（本机 HH:MM）",
+    "type": "string",
+    "default": "01:00",
+    "hint": "24 小时制 HH:MM，默认 01:00，按 AstrBot 主机的本地时间计算。修改后由插件重载生效；留空或格式不对时不会执行自动更新，并写告警日志。插件启动时已经过了当天的时间不会补跑；睡眠或卡顿跨过时间点时会在醒来后补一次。"
   },
   "upstream_package": {
     "description": "【上游更新】npm 包名",
@@ -413,6 +538,12 @@
     "type": "bool",
     "default": false,
     "hint": "打开后 /journey_update 成功时从新版 raw/CHANGELOG.md 截取「旧版 → 新版」的段落一起发出；关闭只报版本和结果。旧版没收录时只截新版一节，超长会截断。"
+  },
+  "update_notice_enabled": {
+    "description": "【上游更新】允许上游播报更新说明",
+    "type": "bool",
+    "default": true,
+    "hint": "上游升级或发现新版本时生成一条更新说明，交给鱼在下次聊天时转告（不直接发到会话、不配图）。与上面的 /journey_update 命令是两套；不想要可关闭。"
   },
   "offline": {
     "description": "【高级】离线模式",
