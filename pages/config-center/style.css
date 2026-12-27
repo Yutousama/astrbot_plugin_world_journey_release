@@ -184,20 +184,37 @@ button:disabled {
   --fp-ink: var(--ui-text);
   --fp-panel: color-mix(in srgb, var(--ui-surface) 91%, transparent);
   --fp-line: var(--ui-border);
-  --fp-visited: #86cdea;
-  --fp-current: #1c748a;
-  --fp-home: #d79542;
+  /* 去过 / 普通到访城市圆点用奶白色，与浅蓝 / 浅绿的点亮区域明显区分；当前=橙色，出发地=青蓝色 */
+  --fp-visited: #fff7ee;
+  --fp-visited-line: #2f7fae;
+  --fp-current: #d9512e;
+  --fp-home: #1c748a;
+  --fp-dash: rgba(197, 92, 55, .72);
   --fp-arrive: rgba(44, 148, 91, .78);
   --fp-arrive-soft: rgba(74, 172, 111, .32);
 }
 
 [data-theme="dark"] .footprints-stage {
   background: radial-gradient(circle at 50% 42%, #19384b 0%, #102838 55%, #081c2a 100%);
-  --fp-visited: #7ccfa0;
-  --fp-current: #75d7ee;
-  --fp-home: #e8b15c;
+  --fp-visited: #fff3e5;
+  --fp-visited-line: #a8e6ba;
+  --fp-current: #ffa078;
+  --fp-home: #75d7ee;
+  --fp-dash: rgba(255, 195, 144, .72);
   --fp-arrive: rgba(136, 232, 174, .82);
   --fp-arrive-soft: rgba(112, 214, 156, .34);
+}
+
+/* 瓦片地图的「去过」是 visitedFill 按当前样式底图叠加后的可见色，和本地地球的省州高亮取色分开。 */
+.footprints-stage[data-map-mode="tile"] {
+  --fp-visited-line: #2f7eae;
+}
+
+[data-theme="dark"] .footprints-stage[data-map-mode="tile"] {
+  /* 深色底图上收起奶白、青蓝和描边的亮度，小圆点不遮地名也不刺眼。 */
+  --fp-visited: #eadbc7;
+  --fp-visited-line: #7fa991;
+  --fp-home: #62b8cc;
 }
 
 .footprints-map,
@@ -374,15 +391,20 @@ button:disabled {
   border-radius: 50%;
 }
 
-.fp-swatch-visited { background: var(--fp-visited); }
+.fp-swatch-visited {
+  background: var(--fp-visited);
+  box-shadow: inset 0 0 0 1px var(--fp-line);
+}
 .fp-swatch-current { background: var(--fp-current); }
 .fp-swatch-home { background: var(--fp-home); }
 .fp-swatch-dash {
   width: 12px;
   height: 2px;
   border-radius: 0;
-  background: repeating-linear-gradient(90deg, #c55c37 0 4px, transparent 4px 6px);
+  background: repeating-linear-gradient(90deg, var(--fp-dash) 0 4px, transparent 4px 6px);
 }
+
+.footprints-stage[data-map-mode="tile"] [data-legend-item="dash"] { display: none; }
 
 .footprints-stage-actions {
   display: flex;
@@ -412,45 +434,44 @@ button:disabled {
 }
 
 .fp-map-marker {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 27px;
-  height: 27px;
+  position: relative;
+  display: block;
+  width: 7px;
+  height: 7px;
   padding: 0;
-  border: 2px solid #fff7ee;
+  border: 1px solid var(--fp-visited-line);
   border-radius: 50%;
-  background: #d9512e;
-  color: #fff;
-  font-size: 11px;
-  font-weight: 700;
-  line-height: 1;
-  box-shadow: 0 2px 8px rgba(34, 30, 26, 0.32);
+  background: var(--fp-visited);
+  box-shadow: 0 1px 3px rgba(34, 30, 26, 0.22);
   transition: transform 0.16s ease, opacity 0.16s ease;
+  cursor: pointer;
+}
+
+/* 圆点本身只有 7px（约为原来 14px 的一半），用透明伪元素补足点击范围。 */
+.fp-map-marker::after {
+  content: "";
+  position: absolute;
+  inset: -7px;
+  border-radius: 50%;
 }
 
 .fp-map-marker:hover,
 .fp-map-marker:focus-visible {
   z-index: 2;
-  outline: 2px solid #fff;
-  transform: scale(1.12);
-}
-
-.fp-map-marker.has-no-photo {
-  width: 15px;
-  height: 15px;
-  border-width: 1.5px;
-  background: #fff3df;
-  box-shadow: 0 1px 5px rgba(34, 30, 26, 0.25);
+  outline: 2px solid var(--fp-home);
+  outline-offset: 2px;
+  transform: scale(1.15);
 }
 
 .fp-map-marker.is-home {
-  border-color: #1c748a;
+  border-color: var(--fp-home);
+  background: var(--fp-home);
 }
 
 .fp-map-marker.is-current {
-  border-color: #fff5dc;
-  box-shadow: 0 0 0 5px rgba(28, 116, 138, 0.38), 0 2px 8px rgba(0, 0, 0, 0.3);
+  border-color: var(--fp-current);
+  background: var(--fp-current);
+  box-shadow: 0 0 0 2px var(--fp-home), 0 1px 4px rgba(0, 0, 0, 0.3);
   transform: scale(1.15);
 }
 
@@ -461,10 +482,10 @@ button:disabled {
 
 @keyframes fp-map-arrival-flash {
   0%, 100% {
-    box-shadow: 0 0 0 3px var(--fp-arrive-soft), 0 2px 8px rgba(0, 0, 0, 0.28);
+    box-shadow: 0 0 0 2px var(--fp-arrive-soft), 0 1px 4px rgba(0, 0, 0, 0.28);
   }
   50% {
-    box-shadow: 0 0 0 11px var(--fp-arrive), 0 0 22px 4px var(--fp-arrive-soft), 0 2px 8px rgba(0, 0, 0, 0.28);
+    box-shadow: 0 0 0 7px var(--fp-arrive), 0 0 14px 2px var(--fp-arrive-soft), 0 1px 5px rgba(0, 0, 0, 0.28);
   }
 }
 

@@ -173,6 +173,7 @@ class FootprintsView {
     this.globe = null;
     this.countriesData = null;
     this.admin1Data = null;
+    this.globeAdmin1Promise = null;
     this.geoPromise = null;
     this.mapPromise = null;
     this.lastFrame = null;
@@ -209,6 +210,7 @@ class FootprintsView {
       drawer: document.getElementById("footprints-drawer"),
     };
     this.engine = new PlaybackEngine({ route: [], onChange: (frame) => this.handleFrame(frame) });
+    this.els.stage.dataset.mapMode = "globe";
     this.bindEvents();
     this.renderDrawer();
     this.updateControls(this.engine.frame());
@@ -249,7 +251,7 @@ class FootprintsView {
       const action = event.target.closest("[data-fp-action]");
       if (!action) return;
       const kind = action.dataset.fpAction;
-      if (kind === "city") this.selectCity(action.dataset.id);
+      if (kind === "city") this.selectCity(action.dataset.id, action.dataset.visitOrder);
       else if (kind === "country") this.selectCountry(action.dataset.id);
       else if (kind === "admin1") this.selectAdmin(action.dataset.id);
       else if (kind === "overview") this.selectOverview();
@@ -299,19 +301,20 @@ class FootprintsView {
         this.host.getPhotos({ force }),
       ]);
       if (token !== this.loadToken) return;
-      if (!data || !Array.isArray(data.cities) || !Array.isArray(data.route) || !data.map) {
+      if (!data || !Array.isArray(data.cities) || !Array.isArray(data.visits)
+        || !Array.isArray(data.route) || !data.map) {
         throw new Error("足迹数据格式不正确");
       }
       this.data = data;
       this.photoById = new Map((photos || []).filter((photo) => photo?.id).map((photo) => [photo.id, photo]));
       this.loaded = true;
       this.selected = null;
-      this.engine.setRoute(data.cities);
+      this.engine.setRoute(data.visits);
       this.els.modeLabel.hidden = !(data.map.base_url && !data.map.offline);
       this.els.modeSelect.value = this.modeChoice;
       this.renderStats();
       this.renderDrawer();
-      this.els.empty.hidden = data.cities.length > 0;
+      this.els.empty.hidden = data.visits.length > 0;
       if (this.active) {
         await this.applyMode({ reason: "" });
       } else {
@@ -363,15 +366,17 @@ class FootprintsView {
     const data = this.data;
     if (!data) return;
     const stats = data.stats || {};
+    const visits = this.routeStops();
     this.els.stats.replaceChildren(
+      h("span", { class: "stat-chip", text: `${stats.visits ?? visits.length} 站` }),
       h("span", { class: "stat-chip", text: `${stats.countries || 0} 国` }),
       h("span", { class: "stat-chip", text: `${stats.admin1 || 0} 省/州` }),
       h("span", { class: "stat-chip", text: `${stats.cities || 0} 城` }),
       h("span", { class: "stat-chip", text: `${stats.photos || 0} 张旅拍` }),
     );
-    const route = data.cities || [];
-    this.els.summary.textContent = route.length
-      ? `从${route[0].name}出发，她已经走过 ${route.length} 座城市。点地图上的亮点看旅拍。`
+    const uniqueCities = new Set(visits.map((visit) => visit.id)).size;
+    this.els.summary.textContent = visits.length
+      ? `从${visits[0].name}出发，她已经走过 ${visits.length} 站，到访 ${uniqueCities} 座城市。点地图上的亮点看旅拍。`
       : "她走过的地方，以及路上拍下的风景。";
   }
 
@@ -455,6 +460,31 @@ class FootprintsView {
     return this.globe;
   }
 
+  /**
+   * 本地地球的省州边界随包提供，读取和解码放在国家底图显示之后异步进行；
+   * 失败时只记录日志，国家与城市足迹照常显示。下次切回地球会重试。
+   */
+  ensureGlobeAdmin1(globe = this.globe) {
+    if (!globe) return Promise.resolve();
+    if (!this.globeAdmin1Promise) {
+      this.globeAdmin1Promise = (async () => {
+        const response = await fetch(new URL("./world-admin1.topo.json", ASSET_BASE).href);
+        if (!response.ok) throw new Error(`本地省州边界读取失败（HTTP ${response.status}）`);
+        const topology = await response.json();
+        if (topology?.type !== "Topology" || !topology.objects?.admin1) throw new Error("本地省州边界格式不正确");
+        const geoLib = this.geoLib || window.WorldJourneyGeo;
+        if (!geoLib || typeof geoLib.topoFeature !== "function") throw new Error("本地省州边界解码器未就绪");
+        return geoLib.topoFeature(topology, topology.objects.admin1);
+      })();
+    }
+    return this.globeAdmin1Promise
+      .then((collection) => { (this.globe || globe)?.setAdmin1(collection); })
+      .catch((error) => {
+        this.globeAdmin1Promise = null;
+        console.warn("本地省州边界读取失败，继续显示国家与城市足迹：", errorText(error));
+      });
+  }
+
   updateRotateLabel() {
     const rotating = Boolean(this.globe?.autoRotate);
     this.els.rotate.hidden = !(this.mode === "globe");
@@ -468,11 +498,13 @@ class FootprintsView {
       this.mapView = null;
     }
     this.mode = "globe";
+    this.els.stage.dataset.mapMode = "globe";
     this.els.map.hidden = true;
     this.els.canvas.hidden = false;
     this.els.rotate.hidden = false;
     this.els.attribution.textContent = "Natural Earth · 本地地球视图";
     const globe = await this.ensureGlobe();
+    void this.ensureGlobeAdmin1(globe);
     globe.setTheme(this.isDark);
     globe.setData(this.data, this.engine.frame());
     globe.setActive(this.active);
@@ -519,6 +551,7 @@ class FootprintsView {
       await view.init();
       this.mapView = view;
       this.mode = "tile";
+      this.els.stage.dataset.mapMode = "tile";
       this.els.rotate.hidden = true;
       this.els.attribution.textContent = "Protomaps © OpenStreetMap contributors";
       this.setLoading(false);
@@ -585,7 +618,7 @@ class FootprintsView {
   }
 
   updateControls(frame) {
-    const count = this.data?.cities?.length || 0;
+    const count = this.routeStops().length;
     this.els.play.disabled = count === 0;
     this.els.replay.disabled = count < 2;
     const playText = frame.status === "playing" ? "暂停" : frame.status === "paused" ? "继续" : frame.status === "done" ? "再播一次" : "播放";
@@ -622,7 +655,7 @@ class FootprintsView {
     if (!this.data) return;
     if (frame.status !== "idle" && frame.status !== "done") return;
     if (this.mode === "tile" && this.mapView) this.onMapZoom(frame.status === "done" ? 6.5 : this.mapView.map.getZoom());
-    else this.els.viewStatus.textContent = "本地 3D 地球 · 点亮国家，点击亮点看旅拍";
+    else this.els.viewStatus.textContent = "本地 3D 地球 · 点亮国家与省州，点击亮点看旅拍";
   }
 
   onMapZoom(zoom) {
@@ -633,11 +666,11 @@ class FootprintsView {
   }
 
   handlePlay() {
-    const count = this.data?.cities?.length || 0;
+    const count = this.routeStops().length;
     if (!count) return;
     if (count === 1) {
       this.engine.pause();
-      const city = this.data.cities[0];
+      const city = this.routeStops()[0];
       this.selectCity(city.id);
       this.showNotice(`已经走完这段旅程，目前只有${city.name}这一站。`);
       return;
@@ -650,7 +683,7 @@ class FootprintsView {
   }
 
   handleReplay() {
-    if ((this.data?.cities?.length || 0) < 2) return;
+    if (this.routeStops().length < 2) return;
     this.selected = null;
     this.renderDrawer();
     this.engine.replay();
@@ -683,21 +716,43 @@ class FootprintsView {
   }
 
   adminName(code) {
-    const feature = this.admin1Data?.features?.find((item) => item.properties?.iso_3166_2 === code);
-    return feature?.properties?.name_zh || code;
+    const key = String(code || "").toUpperCase();
+    const feature = this.admin1Data?.features?.find((item) => item.properties?.iso_3166_2 === code)
+      || this.globe?.admin1ByCode.get(key)?.[0];
+    return feature?.properties?.name_zh
+      || this.data?.cities?.find((city) => city.admin1 === code)?.admin1_name
+      || code;
   }
 
+  routeStops() { return this.data?.visits || this.data?.cities || []; }
+
   cityById(id) { return this.data?.cities?.find((city) => city.id === id) || null; }
+
+  visitsForCity(id) { return this.routeStops().filter((visit) => visit.id === id); }
+
+  visitById(visitId) { return this.routeStops().find((visit) => visit.visit_id === visitId) || null; }
+
+  visitForCity(id, visitOrder = null) {
+    const visits = this.visitsForCity(id);
+    if (!visits.length) return null;
+    if (visitOrder !== null && visitOrder !== undefined && visitOrder !== "") {
+      const exact = visits.find((visit) => Number(visit.visit_order) === Number(visitOrder));
+      if (exact) return exact;
+    }
+    // 从地图定位点进入同城详情时，默认看最近一次到访。
+    return visits[visits.length - 1];
+  }
 
   pauseForSelection() {
     if (this.engine.status === "playing") this.engine.pause();
   }
 
-  selectCity(id) {
+  selectCity(id, visitOrder = null) {
     const city = this.cityById(id);
     if (!city) return;
+    const visit = this.visitForCity(id, visitOrder);
     this.pauseForSelection();
-    this.selected = { type: "city", id };
+    this.selected = { type: "city", id, visitId: visit?.visit_id || "" };
     this.renderDrawer();
     if (this.mode === "tile" && this.mapView) {
       this.mapView.playbackBase = { cursor: this.engine.frame().cursor, view: this.mapView.cityView(city) };
@@ -735,10 +790,15 @@ class FootprintsView {
 
   selectedCities() {
     if (!this.selected) return [];
-    if (this.selected.type === "city") return this.cityById(this.selected.id) ? [this.cityById(this.selected.id)] : [];
-    return this.data?.cities.filter((city) => this.selected.type === "country"
+    if (this.selected.type === "city") {
+      const visit = this.selected.visitId
+        ? this.visitById(this.selected.visitId)
+        : this.visitForCity(this.selected.id);
+      return visit ? [visit] : [];
+    }
+    return this.routeStops().filter((city) => this.selected.type === "country"
       ? city.country === this.selected.id
-      : city.admin1 === this.selected.id) || [];
+      : city.admin1 === this.selected.id);
   }
 
   selectedPhotos(cities = this.selectedCities()) {
@@ -768,9 +828,11 @@ class FootprintsView {
       return;
     }
     if (this.selected.type === "city") {
-      const city = this.cityById(this.selected.id);
-      if (!city) { this.selected = null; drawer.replaceChildren(this.renderOverview()); return; }
-      drawer.replaceChildren(this.renderCityDetail(city));
+      const visit = this.selected.visitId
+        ? this.visitById(this.selected.visitId)
+        : this.visitForCity(this.selected.id);
+      if (!visit) { this.selected = null; drawer.replaceChildren(this.renderOverview()); return; }
+      drawer.replaceChildren(this.renderCityDetail(visit));
       return;
     }
     const selectedCities = this.selectedCities();
@@ -782,39 +844,49 @@ class FootprintsView {
 
   renderOverview() {
     const data = this.data;
+    const visits = this.routeStops();
     const groups = new Map();
-    for (const city of data.cities) {
-      const code = city.country || "??";
+    for (const visit of visits) {
+      const code = visit.country || "??";
       if (!groups.has(code)) groups.set(code, []);
-      groups.get(code).push(city);
+      groups.get(code).push(visit);
     }
     const children = [
       h("div", { class: "fp-drawer-head" },
         h("p", { class: "fp-kicker", text: "旅程总览" }),
         h("h3", { text: `去过 ${data.stats.countries} 个国家` }),
-        h("p", { class: "fp-drawer-sub", text: `点亮 ${data.stats.admin1} 个省 / 州，留下 ${data.stats.cities} 个到访点。` }),
+        h("p", { class: "fp-drawer-sub", text: `点亮 ${data.stats.admin1} 个省 / 州，留下 ${visits.length} 次到访（${data.stats.cities} 座城市）。` }),
       ),
     ];
     for (const [code, cities] of groups) {
       const photoCount = cities.reduce((sum, city) => sum + (city.photo_count || 0), 0);
+      const uniqueCount = new Set(cities.map((city) => city.id)).size;
+      const cityCount = cities.length > uniqueCount ? `${uniqueCount} 城 · ${cities.length} 站` : `${uniqueCount} 城`;
       children.push(h("section", { class: "fp-country-group" },
         h("button", {
           type: "button", class: "fp-country-heading", dataset: { fpAction: "country", id: code },
           "aria-label": `查看${this.countryName(code)}的足迹`,
         },
         h("span", { text: this.countryName(code) }),
-        h("span", { class: "fp-group-count", text: `${cities.length} 城${photoCount ? ` · ${photoCount} 张旅拍` : ""}` }),
+        h("span", { class: "fp-group-count", text: `${cityCount}${photoCount ? ` · ${photoCount} 张旅拍` : ""}` }),
         ),
-        h("div", { class: "fp-city-list" }, cities.map((city) => h("button", {
-          type: "button", class: "fp-city-row", dataset: { fpAction: "city", id: city.id },
-        },
-        h("span", { class: "fp-city-order", text: String((city.visit_order || 0) + 1).padStart(2, "0") }),
-        h("span", { class: "fp-city-row-main" },
-          h("strong", { text: city.name }),
-          h("small", { text: `${city.admin1_name || city.region || city.country}${city.is_home ? " · 出发地" : city.is_here ? " · 现在这里" : ""}` }),
-        ),
-        h("span", { class: "fp-city-row-meta", text: city.photo_count ? `${city.photo_count} 张` : (city.diary_count ? `${city.diary_count} 篇日记` : "到访") }),
-        ))),
+        h("div", { class: "fp-city-list" }, cities.map((city) => {
+          const placeTag = city.is_home ? (city.visit_order === 0 ? "出发地" : "回家") : (city.is_here ? "现在这里" : "");
+          const tags = [city.admin1_name || city.region || city.country, placeTag, city.is_revisit ? "重访" : ""].filter(Boolean);
+          const date = city.visit_date ? String(city.visit_date).slice(5) : "";
+          const activity = city.photo_count ? `${city.photo_count} 张` : (city.diary_count ? `${city.diary_count} 篇日记` : "到访");
+          return h("button", {
+            type: "button", class: "fp-city-row",
+            dataset: { fpAction: "city", id: city.id, visitOrder: String(city.visit_order) },
+          },
+          h("span", { class: "fp-city-order", text: String((city.visit_order || 0) + 1).padStart(2, "0") }),
+          h("span", { class: "fp-city-row-main" },
+            h("strong", { text: city.name }),
+            h("small", { text: tags.join(" · ") }),
+          ),
+          h("span", { class: "fp-city-row-meta", text: [date, activity].filter(Boolean).join(" · ") }),
+          );
+        })),
       ));
     }
     return h("div", { class: "fp-drawer-content" }, children);
@@ -823,12 +895,16 @@ class FootprintsView {
   renderCityDetail(city) {
     const country = this.countryName(city.country);
     const photos = this.selectedPhotos([city]);
+    const cityVisits = this.visitsForCity(city.id).length;
     const children = [
       h("div", { class: "fp-drawer-head" },
         h("button", { type: "button", class: "fp-back-btn", dataset: { fpAction: "overview" }, text: "‹ 全部足迹" }),
-        h("p", { class: "fp-kicker", text: `第 ${(city.visit_order || 0) + 1} 站` }),
+        h("p", { class: "fp-kicker", text: `第 ${(city.visit_order || 0) + 1} 站${city.is_revisit ? " · 重访" : ""}` }),
         h("h3", { text: city.name }),
-        h("p", { class: "fp-drawer-sub", text: `${city.admin1_name || city.region || ""} · ${country}` }),
+        h("p", {
+          class: "fp-drawer-sub",
+          text: `${city.admin1_name || city.region || ""} · ${country}${city.visit_date ? ` · 到访 ${city.visit_date}` : ""}${cityVisits > 1 ? ` · 共到访 ${cityVisits} 次` : ""}`,
+        }),
         h("div", { class: "fp-detail-chips" },
           h("span", { class: "stat-chip", text: `${city.photo_count || 0} 张旅拍` }),
           h("span", { class: "stat-chip", text: `${city.diary_count || 0} 篇日记` }),
@@ -836,23 +912,27 @@ class FootprintsView {
         ),
       ),
     ];
-    children.push(this.renderPhotos(photos, `还没有${city.name}的旅拍。`));
+    children.push(this.renderPhotos(photos, `这一次到访还没有${city.name}的旅拍。`));
     return h("div", { class: "fp-drawer-content" }, children);
   }
 
   renderRegionDetail(name, kicker, cities) {
     const photos = this.selectedPhotos(cities);
+    const names = [...new Set(cities.map((city) => city.name))];
+    const visitCount = cities.length > names.length ? ` · ${cities.length} 站` : "";
     const children = [
       h("div", { class: "fp-drawer-head" },
         h("button", { type: "button", class: "fp-back-btn", dataset: { fpAction: "overview" }, text: "‹ 全部足迹" }),
-        h("p", { class: "fp-kicker", text: `${kicker} · ${cities.length} 座城市` }),
+        h("p", { class: "fp-kicker", text: `${kicker} · ${names.length} 座城市${visitCount}` }),
         h("h3", { text: name }),
-        h("p", { class: "fp-drawer-sub", text: `到访 ${cities.map((city) => city.name).join("、")}` }),
+        h("p", { class: "fp-drawer-sub", text: `到访 ${names.join("、")}` }),
       ),
     ];
     children.push(h("div", { class: "fp-region-cities" }, cities.map((city) => h("button", {
-      type: "button", class: "fp-mini-city", dataset: { fpAction: "city", id: city.id },
-    }, h("strong", { text: city.name }), h("small", { text: `${city.photo_count || 0} 张旅拍 · ${city.diary_count || 0} 篇日记` })))));
+      type: "button", class: "fp-mini-city",
+      dataset: { fpAction: "city", id: city.id, visitOrder: String(city.visit_order ?? "") },
+    }, h("strong", { text: city.is_revisit ? `${city.name} · 重访` : city.name }),
+    h("small", { text: `${city.photo_count || 0} 张旅拍 · ${city.diary_count || 0} 篇日记${city.visit_date ? ` · ${String(city.visit_date).slice(5)}` : ""}` })))));
     children.push(this.renderPhotos(photos, "这一带还没有旅拍。"));
     return h("div", { class: "fp-drawer-content" }, children);
   }

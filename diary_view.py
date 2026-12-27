@@ -24,6 +24,7 @@ class DiaryEntry:
 
     date_key: str
     city: str
+    city_id: str
     body: str
     mtime: float
 
@@ -59,6 +60,7 @@ def parse_entries(text: str, mtime: float) -> list[DiaryEntry]:
         out.append(DiaryEntry(
             date_key=meta.get("date", ""),
             city=meta.get("city") or "不知道在哪",
+            city_id=meta.get("cityId", "").strip(),
             body=text[end:stop].strip(),
             mtime=mtime,
         ))

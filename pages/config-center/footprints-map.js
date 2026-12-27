@@ -291,9 +291,10 @@ export class TileFootprintsMap {
     this.frame = frame;
     this.arrivedCursor = -1;
     if (!this.map) return;
+    const routeStops = Array.isArray(data.visits) ? data.visits : data.cities;
     this.routeGeometry = [];
-    for (let i = 0; i < data.cities.length - 1; i += 1) {
-      const from = data.cities[i], to = data.cities[i + 1];
+    for (let i = 0; i < routeStops.length - 1; i += 1) {
+      const from = routeStops[i], to = routeStops[i + 1];
       const points = greatCircleLine(from, to, 72);
       this.routeGeometry.push({
         points, segments: splitAntimeridian(points), follow: unwrapLongitudes(points),
@@ -310,12 +311,11 @@ export class TileFootprintsMap {
     for (const city of this.data.cities || []) {
       const button = document.createElement("button");
       button.type = "button";
-      button.className = `fp-map-marker${city.photo_count ? "" : " has-no-photo"}${city.is_home ? " is-home" : ""}`;
+      // 与本地 3D 地球一致：纯色圆点只表达出发地 / 当前目标 / 普通到访城市，
+      // 不在圆点上叠旅拍数量；数量、日记数等仍在右侧详情里展示。
+      button.className = `fp-map-marker${city.is_home ? " is-home" : ""}`;
       button.dataset.cityId = city.id;
       button.setAttribute("aria-label", `${city.name}，${city.photo_count ? `${city.photo_count} 张旅拍` : "没有旅拍"}`);
-      const count = document.createElement("span");
-      count.textContent = city.photo_count ? String(city.photo_count) : "";
-      button.append(count);
       button.addEventListener("click", (event) => {
         event.stopPropagation();
         this.playbackBase = { cursor: this.playbackCursor, view: this.currentView() };
@@ -333,7 +333,7 @@ export class TileFootprintsMap {
 
   revealedCodes() {
     const frame = this.frame;
-    const cities = this.data.cities || [];
+    const cities = this.data.visits || this.data.cities || [];
     if (!frame || frame.status === "idle" || frame.status === "done" || !frame.leg) {
       return {
         countries: new Set((this.data.visited_countries || []).map((code) => String(code).toUpperCase())),
@@ -378,13 +378,16 @@ export class TileFootprintsMap {
     const zoom = this.map.getZoom();
     const frame = this.frame;
     const active = frame && frame.status !== "idle" && frame.status !== "done";
-    const targetId = active && frame.leg ? frame.leg.to.id : "";
+    const cities = this.data?.cities || [];
+    const targetId = active && frame.leg
+      ? frame.leg.to.id
+      : String(this.data?.here_id || cities.find((city) => city.is_here)?.id || "");
     for (const marker of this.markers) {
       const element = marker.getElement();
       const id = element.dataset.cityId;
       const show = zoom >= FOOTPRINT_MARKER_MIN_ZOOM || (active && id === targetId);
       element.classList.toggle("is-zoomed-out", !show);
-      element.classList.toggle("is-current", active && id === targetId);
+      element.classList.toggle("is-current", Boolean(targetId) && id === targetId);
     }
     this.onZoom?.(zoom);
   }

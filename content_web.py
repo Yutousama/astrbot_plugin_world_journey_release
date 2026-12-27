@@ -12,6 +12,8 @@ import json
 import logging
 import re
 from collections.abc import Mapping
+from datetime import date as date_type
+from datetime import datetime, timedelta, timezone
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
@@ -49,7 +51,7 @@ def diary_payload(plugin: Any) -> dict[str, Any]:
     entries = read_diary_entries(list(directories or []))
     return {
         "entries": [
-            {"date": entry.date_key, "city": entry.city, "body": entry.body}
+            {"date": entry.date_key, "city": entry.city, "city_id": entry.city_id, "body": entry.body}
             for entry in entries
         ],
         "total": len(entries),
@@ -196,6 +198,311 @@ def _string_ids(value: Any) -> list[str]:
     return result
 
 
+def _parse_moment(value: Any) -> datetime | None:
+    text = str(value or "").strip()
+    if not text:
+        return None
+    try:
+        if text.endswith(("Z", "z")):
+            text = text[:-1] + "+00:00"
+        moment = datetime.fromisoformat(text)
+        if moment.tzinfo is None:
+            moment = moment.replace(tzinfo=timezone.utc)
+        return moment.astimezone(timezone.utc)
+    except (TypeError, ValueError):
+        return None
+
+
+def _moment_text(moment: datetime) -> str:
+    return moment.astimezone(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+
+def _city_offset(city: Mapping[str, Any]) -> timedelta:
+    """按经度估算当地时区，只用于把日记日期/事件时间排到同一天。"""
+    try:
+        lon = max(-180.0, min(180.0, float(city.get("lon") or 0)))
+    except (TypeError, ValueError):
+        lon = 0.0
+    return timedelta(hours=int(round(lon / 15.0)))
+
+
+def _city_local_date(moment: datetime, city: Mapping[str, Any]) -> str:
+    return moment.astimezone(timezone(_city_offset(city))).date().isoformat()
+
+
+def _date_noon_utc(value: Any, city: Mapping[str, Any]) -> datetime | None:
+    try:
+        day = date_type.fromisoformat(str(value or "").strip())
+    except ValueError:
+        return None
+    local = datetime(day.year, day.month, day.day, 12, 0, tzinfo=timezone(_city_offset(city)))
+    return local.astimezone(timezone.utc)
+
+
+def _arrow_names(text: Any) -> tuple[str, str]:
+    """从 `A → B` 的措辞里取出发地和目的地名称。"""
+    match = re.search(r"(?:^|[，,。])\s*([^，,。→\n]+?)\s*→\s*([^，,。\n]+)", str(text or ""))
+    if match is None:
+        return "", ""
+    return match.group(1).strip(), match.group(2).strip()
+
+
+def _arrival_event_name(event: Mapping[str, Any]) -> str:
+    match = re.match(r"^到了。\s*([^，,。\n]+)", str(event.get("text") or "").strip())
+    return match.group(1).strip() if match else ""
+
+
+def _city_from_arrow(
+    event: Mapping[str, Any],
+    *,
+    destination: bool,
+    by_name: Mapping[str, str],
+    fallback: str = "",
+) -> str:
+    origin, target = _arrow_names(event.get("text"))
+    name = target if destination else origin
+    return by_name.get(name, "") or fallback
+
+
+def _city_from_arrival(event: Mapping[str, Any], geo_by_id: Mapping[str, dict[str, Any]], by_name: Mapping[str, str]) -> str:
+    key = str(event.get("key") or "")
+    # 先按城市 id 后缀匹配（匹配最长前缀，未来即使出现带短横线的 id 也不会截错）。
+    for city_id in sorted(geo_by_id, key=len, reverse=True):
+        if key.endswith("-" + city_id):
+            return city_id
+    return by_name.get(_arrival_event_name(event), "")
+
+
+def _city_from_photo(photo: Mapping[str, Any], geo_by_id: Mapping[str, dict[str, Any]], by_name: Mapping[str, str]) -> str:
+    target = str(photo.get("city_id") or "").strip()
+    if target in geo_by_id:
+        return target
+    return by_name.get(str(photo.get("city") or "").strip(), "")
+
+
+def _city_from_diary(entry: Mapping[str, Any], geo_by_id: Mapping[str, dict[str, Any]], by_name: Mapping[str, str]) -> str:
+    target = str(entry.get("city_id") or "").strip()
+    if target in geo_by_id:
+        return target
+    return by_name.get(str(entry.get("city") or "").strip(), "")
+
+
+def _merge_stop_candidates(candidates: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """按时间排序并合并连续的同一座城；隔了别的城再回来仍保留为新的到访。"""
+    ordered = sorted(candidates, key=lambda item: (item["when"], item["priority"], item["ordinal"]))
+    stops: list[dict[str, Any]] = []
+    for candidate in ordered:
+        city_id = candidate["city_id"]
+        if stops and stops[-1]["city_id"] == city_id:
+            stop = stops[-1]
+            stop["sources"].add(candidate["source"])
+            stop["end_when"] = max(stop["end_when"], candidate["when"])
+            if candidate["when"] < stop["start_when"]:
+                stop["start_when"] = candidate["when"]
+                stop["visit_date"] = candidate["date"]
+            if candidate.get("real") and (
+                stop["real_at_when"] is None or candidate["when"] < stop["real_at_when"]
+            ):
+                stop["real_at_when"] = candidate["when"]
+            continue
+        stops.append(
+            {
+                "city_id": city_id,
+                "start_when": candidate["when"],
+                "end_when": candidate["when"],
+                "visit_date": candidate["date"],
+                "sources": {candidate["source"]},
+                "real_at_when": candidate["when"] if candidate.get("real") else None,
+            }
+        )
+    return stops
+
+
+def _build_visit_stops(
+    engine_dir: Path,
+    geo_by_id: Mapping[str, dict[str, Any]],
+    by_name: Mapping[str, str],
+    *,
+    home_id: str,
+    photos: list[dict[str, Any]],
+    entries: list[dict[str, Any]],
+    raw_visited: list[str],
+    warnings: list[str],
+    note_unmapped: Any,
+) -> list[dict[str, Any]]:
+    """构建按时间排列的到访序列。
+
+    到站/回家事件给精确时间与重访；日记、旅拍只在事件日志缺失时补位。
+    日记与旅拍不是每天都有，不能单独决定完整路线。相邻的同城证据合为一次到访，
+    被其他城市隔开的同城记录保留为新的到访（回家再出发也一样）。
+    """
+    events: list[dict[str, Any]] = []
+    events_path = engine_dir / "events.jsonl"
+    if events_path.is_file():
+        try:
+            with events_path.open("r", encoding="utf-8-sig", errors="replace") as handle:
+                for line in handle:
+                    if not line.strip():
+                        continue
+                    try:
+                        item = json.loads(line)
+                    except ValueError:
+                        continue
+                    if isinstance(item, dict):
+                        events.append(item)
+        except OSError:
+            warnings.append("到站事件日志暂不可读，已用日记与旅拍回退")
+
+    event_candidates: list[dict[str, Any]] = []
+    seen_event_keys: set[str] = set()
+    start_checked = False
+
+    def add_candidate(
+        target: list[dict[str, Any]],
+        city_id: str,
+        moment: datetime,
+        date_text: str,
+        source: str,
+        priority: int,
+        ordinal: int,
+        real: bool,
+    ) -> None:
+        target.append(
+            {
+                "city_id": city_id,
+                "when": moment,
+                "date": date_text,
+                "source": source,
+                "priority": priority,
+                "ordinal": ordinal,
+                "real": real,
+            }
+        )
+
+    for index, event in enumerate(events):
+        event_type = str(event.get("type") or "")
+        key = str(event.get("key") or "")
+        moment = _parse_moment(event.get("ts"))
+        if event_type == "journey.depart" and not start_checked:
+            start_checked = True
+            city_id = _city_from_arrow(event, destination=False, by_name=by_name, fallback=home_id)
+            if city_id and moment is not None:
+                add_candidate(
+                    event_candidates, city_id, moment, _city_local_date(moment, geo_by_id[city_id]),
+                    "depart", 0, index, True,
+                )
+        elif event_type == "journey.arrive":
+            if key and key in seen_event_keys:
+                continue
+            if key:
+                seen_event_keys.add(key)
+            city_id = _city_from_arrival(event, geo_by_id, by_name)
+            if not city_id:
+                note_unmapped(_arrival_event_name(event) or key)
+                continue
+            if moment is not None:
+                add_candidate(
+                    event_candidates, city_id, moment, _city_local_date(moment, geo_by_id[city_id]),
+                    "arrive", 0, index, True,
+                )
+        elif event_type == "journey.home":
+            if key and key in seen_event_keys:
+                continue
+            if key:
+                seen_event_keys.add(key)
+            _, destination = _arrow_names(event.get("text"))
+            city_id = by_name.get(destination, "") or home_id
+            if not city_id:
+                note_unmapped(destination)
+                continue
+            if moment is not None:
+                add_candidate(
+                    event_candidates, city_id, moment, _city_local_date(moment, geo_by_id[city_id]),
+                    "home", 0, index, True,
+                )
+
+    evidence: list[dict[str, Any]] = []
+    evidence_ordinal = len(events)
+    for entry in entries:
+        city_id = _city_from_diary(entry, geo_by_id, by_name)
+        if not city_id:
+            continue
+        day = str(entry.get("date") or "").strip()
+        moment = _date_noon_utc(day, geo_by_id[city_id])
+        if moment is None:
+            continue
+        add_candidate(evidence, city_id, moment, day, "diary", 2, evidence_ordinal, False)
+        evidence_ordinal += 1
+    for photo in photos:
+        city_id = _city_from_photo(photo, geo_by_id, by_name)
+        if not city_id:
+            continue
+        city = geo_by_id[city_id]
+        day = str(photo.get("date") or "").strip()
+        at = _parse_moment(photo.get("at"))
+        if at is not None:
+            add_candidate(evidence, city_id, at, day or _city_local_date(at, city), "photo", 1, evidence_ordinal, True)
+        else:
+            moment = _date_noon_utc(day, city)
+            if moment is None:
+                continue
+            add_candidate(evidence, city_id, moment, day, "photo", 1, evidence_ordinal, False)
+        evidence_ordinal += 1
+
+    # 事件已经覆盖的停留（同一城、同一停留区间或同一当地日期）不再用日记/旅拍补一遍；
+    # 事件日志缺失的日期仍由证据补位。
+    event_stops = _merge_stop_candidates(event_candidates)
+    for index, stop in enumerate(event_stops):
+        stop["cover_until"] = (
+            event_stops[index + 1]["start_when"]
+            if index + 1 < len(event_stops)
+            else datetime.max.replace(tzinfo=timezone.utc)
+        )
+    extra: list[dict[str, Any]] = []
+    for candidate in evidence:
+        covered = False
+        for stop in event_stops:
+            if stop["city_id"] != candidate["city_id"]:
+                continue
+            if stop["start_when"] <= candidate["when"] < stop["cover_until"]:
+                covered = True
+                break
+            if candidate["date"] == stop["visit_date"]:
+                covered = True
+                break
+        if not covered:
+            extra.append(candidate)
+
+    stops = _merge_stop_candidates(event_candidates + extra)
+    seen = {stop["city_id"] for stop in stops}
+    if not stops and home_id:
+        stops.append(
+            {
+                "city_id": home_id,
+                "start_when": None,
+                "end_when": None,
+                "visit_date": "",
+                "sources": {"home"},
+                "real_at_when": None,
+            }
+        )
+        seen.add(home_id)
+    for city_id in raw_visited:
+        if city_id in geo_by_id and city_id not in seen:
+            stops.append(
+                {
+                    "city_id": city_id,
+                    "start_when": None,
+                    "end_when": None,
+                    "visit_date": "",
+                    "sources": {"everVisited"},
+                    "real_at_when": None,
+                }
+            )
+            seen.add(city_id)
+    return stops
+
+
 def _configured_memory_dirs(plugin: Any) -> list[Path]:
     result: list[Path] = []
 
@@ -225,7 +532,11 @@ def _configured_memory_dirs(plugin: Any) -> list[Path]:
 
 
 def footprints_payload(plugin: Any) -> dict[str, Any]:
-    """只读汇总历史足迹、日记和旅拍；不启动或访问 sidecar。"""
+    """只读汇总时间线足迹、日记和旅拍；不启动或访问 sidecar。
+
+    `visits` 是保留重访的按时间到访序列；`cities` 是同城聚合后的唯一城市，
+    供地图定位点/详情使用。到站事件是时间线主来源，日记与旅拍用于补位和计数。
+    """
     engine_dir = Path(getattr(plugin, "engine_dir", Path(plugin.data_dir) / "engine"))
     warnings: list[str] = []
     state: dict[str, Any] = {}
@@ -251,6 +562,12 @@ def footprints_payload(plugin: Any) -> dict[str, Any]:
 
     geo_cities = _read_city_geo(plugin)
     geo_by_id = {city["id"]: city for city in geo_cities}
+    by_name: dict[str, str] = {}
+    for city in geo_cities:
+        name = str(city.get("name") or "").strip()
+        if name:
+            by_name.setdefault(name, str(city["id"]))
+
     home_raw = str(state.get("homeId") or "").strip()
     here_raw = str(state.get("hereId") or "").strip()
     unmapped_city_ids: list[str] = []
@@ -262,13 +579,6 @@ def footprints_payload(plugin: Any) -> dict[str, Any]:
     for value in [home_raw, here_raw, *raw_visited]:
         if value and value not in geo_by_id:
             note_unmapped(value)
-
-    route_ids: list[str] = []
-    if home_raw in geo_by_id:
-        route_ids.append(home_raw)
-    for value in raw_visited:
-        if value in geo_by_id and value not in route_ids:
-            route_ids.append(value)
     home_id = home_raw if home_raw in geo_by_id else ""
     here_id = here_raw if here_raw in geo_by_id else ""
 
@@ -285,36 +595,91 @@ def footprints_payload(plugin: Any) -> dict[str, Any]:
     except Exception:
         warnings.append("日记索引暂不可读，本次不显示日记统计")
 
-    by_name: dict[str, str] = {}
-    for city_id in route_ids:
-        city = geo_by_id[city_id]
-        by_name.setdefault(str(city.get("name") or "").strip(), city_id)
-    photos_by_city: dict[str, list[str]] = {city_id: [] for city_id in route_ids}
+    stops = _build_visit_stops(
+        engine_dir,
+        geo_by_id,
+        by_name,
+        home_id=home_id,
+        photos=photos,
+        entries=entries,
+        raw_visited=raw_visited,
+        warnings=warnings,
+        note_unmapped=note_unmapped,
+    )
+    stop_city_ids = {stop["city_id"] for stop in stops}
+    city_indices: dict[str, list[int]] = {}
+    for index, stop in enumerate(stops):
+        stop["photo_ids"] = []
+        stop["diary_count"] = 0
+        stop["last_date"] = ""
+        city_indices.setdefault(stop["city_id"], []).append(index)
+
+    photos_by_city: dict[str, list[str]] = {city_id: [] for city_id in stop_city_ids}
     unmapped_photo_ids: list[str] = []
     for photo in photos:
-        target = str(photo.get("city_id") or "").strip()
-        if target not in photos_by_city:
-            target = by_name.get(str(photo.get("city") or "").strip(), "")
-        if target:
-            photos_by_city[target].append(str(photo["id"]))
-        elif photo.get("id"):
-            unmapped_photo_ids.append(str(photo["id"]))
-
-    diary_counts = {city_id: 0 for city_id in route_ids}
-    last_dates = {city_id: "" for city_id in route_ids}
-    for entry in entries:
-        target = by_name.get(str(entry.get("city") or "").strip())
-        if not target:
+        target = _city_from_photo(photo, geo_by_id, by_name)
+        if target not in stop_city_ids:
+            if photo.get("id"):
+                unmapped_photo_ids.append(str(photo["id"]))
             continue
-        diary_counts[target] += 1
-        date = str(entry.get("date") or "").strip()
-        if date and date > last_dates[target]:
-            last_dates[target] = date
+        photo_id = str(photo.get("id") or "")
+        if photo_id:
+            photos_by_city[target].append(photo_id)
+        indices = city_indices[target]
+        chosen = indices[-1]
+        moment = _parse_moment(photo.get("at"))
+        if moment is not None:
+            eligible = [
+                index for index in indices
+                if stops[index]["start_when"] is not None and stops[index]["start_when"] <= moment
+            ]
+            if eligible:
+                chosen = eligible[-1]
+            elif stops[indices[0]]["start_when"] is not None:
+                chosen = indices[0]
+        else:
+            day = str(photo.get("date") or "").strip()
+            if day:
+                eligible = [
+                    index for index in indices
+                    if stops[index]["visit_date"] and stops[index]["visit_date"] <= day
+                ]
+                if eligible:
+                    chosen = eligible[-1]
+                elif stops[indices[0]]["visit_date"]:
+                    chosen = indices[0]
+        if photo_id:
+            stops[chosen]["photo_ids"].append(photo_id)
 
+    for entry in entries:
+        target = _city_from_diary(entry, geo_by_id, by_name)
+        if target not in stop_city_ids:
+            continue
+        indices = city_indices[target]
+        chosen = indices[-1]
+        day = str(entry.get("date") or "").strip()
+        if day:
+            eligible = [
+                index for index in indices
+                if stops[index]["visit_date"] and stops[index]["visit_date"] <= day
+            ]
+            if eligible:
+                chosen = eligible[-1]
+        stop = stops[chosen]
+        stop["diary_count"] += 1
+        if day and day > stop["last_date"]:
+            stop["last_date"] = day
+
+    last_index_by_city: dict[str, int] = {}
+    for index, stop in enumerate(stops):
+        last_index_by_city[stop["city_id"]] = index
+
+    visits: list[dict[str, Any]] = []
     countries: list[str] = []
     admin1_codes: list[str] = []
-    cities: list[dict[str, Any]] = []
-    for order, city_id in enumerate(route_ids):
+    seen_cities: set[str] = set()
+    for order, stop in enumerate(stops):
+        city_id = stop["city_id"]
         geo = geo_by_id[city_id]
         country = str(geo.get("country") or "").upper()
         admin1 = str(geo.get("admin1") or "")
@@ -322,18 +687,52 @@ def footprints_payload(plugin: Any) -> dict[str, Any]:
             countries.append(country)
         if admin1 and admin1 not in admin1_codes:
             admin1_codes.append(admin1)
-        photo_ids = photos_by_city[city_id]
+        visit = dict(geo)
+        visit.update(
+            {
+                "visit_id": f"{city_id}:{order}",
+                "id": city_id,
+                "city_id": city_id,
+                "country": country,
+                "is_home": city_id == home_id,
+                "is_here": city_id == here_id and order == last_index_by_city[city_id],
+                "visit_order": order,
+                "visit_date": stop["visit_date"],
+                "is_revisit": city_id in seen_cities,
+                "at": _moment_text(stop["real_at_when"]) if stop["real_at_when"] is not None else "",
+                "sources": sorted(stop["sources"]),
+                "photo_ids": list(stop["photo_ids"]),
+                "photo_count": len(stop["photo_ids"]),
+                "diary_count": stop["diary_count"],
+                "last_date": stop["last_date"],
+            }
+        )
+        visits.append(visit)
+        seen_cities.add(city_id)
+
+    cities: list[dict[str, Any]] = []
+    seen_cities.clear()
+    for order, stop in enumerate(stops):
+        city_id = stop["city_id"]
+        if city_id in seen_cities:
+            continue
+        seen_cities.add(city_id)
+        geo = geo_by_id[city_id]
+        indices = city_indices[city_id]
+        photo_ids = photos_by_city.get(city_id, [])
+        last_date = max((stops[index]["last_date"] for index in indices), default="")
         city = dict(geo)
         city.update(
             {
-                "country": country,
+                "country": str(geo.get("country") or "").upper(),
                 "is_home": city_id == home_id,
                 "is_here": city_id == here_id,
                 "visit_order": order,
+                "visit_count": len(indices),
                 "photo_count": len(photo_ids),
                 "photo_ids": photo_ids,
-                "diary_count": diary_counts[city_id],
-                "last_date": last_dates[city_id],
+                "diary_count": sum(stops[index]["diary_count"] for index in indices),
+                "last_date": last_date,
             }
         )
         cities.append(city)
@@ -349,10 +748,11 @@ def footprints_payload(plugin: Any) -> dict[str, Any]:
     return {
         "home_id": home_id,
         "here_id": here_id,
-        "route": route_ids,
+        "route": [visit["id"] for visit in visits],
         "visited_countries": countries,
         "visited_admin1": admin1_codes,
         "cities": cities,
+        "visits": visits,
         "unmapped_photo_ids": unmapped_photo_ids,
         "unmapped_city_ids": unmapped_city_ids,
         "map": {"base_url": base_url, "offline": bool(cfg.get("offline", False))},
@@ -360,6 +760,7 @@ def footprints_payload(plugin: Any) -> dict[str, Any]:
             "countries": len(countries),
             "admin1": len(admin1_codes),
             "cities": len(cities),
+            "visits": len(visits),
             "photos": len(photos),
         },
         "warnings": warnings,

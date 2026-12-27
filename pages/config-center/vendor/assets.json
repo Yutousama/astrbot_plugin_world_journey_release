@@ -7,11 +7,15 @@
   "geo": {
     "d3Geo": "3.1.2",
     "topojsonClient": "3.1.0",
-    "js": "22764cbd9d7be9a28e35ed1b9a87067c9dc87b332562e80a3f599911e2f624b7"
+    "js": "ec968053c99e53e972e58d0417e21b5e4b728683264dae0c268cab34cc851bf7"
   },
   "world": {
     "file": "world-110m.topo.json",
     "sha256": "4cead7cf47e54d5658f8d30c7557d719e2d450366951430365f5abc0fb854636"
+  },
+  "admin1": {
+    "file": "world-admin1.topo.json",
+    "sha256": "81d774042b3f625b32196a07e92553245d9160b000655cbf505802fc3a2daba7"
   },
   "dashLine": {
     "file": "china-nine-dash-line.geojson",
