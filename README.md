@@ -5,7 +5,7 @@
 - 发布仓库：<https://github.com/Yutousama/astrbot_plugin_world_journey_release>
 - 开发仓库：<https://github.com/Yutousama/astrbot_plugin_world_journey>
 - 插件作者：**yutou**
-- 版本：**v1.1.1**
+- 版本：**v1.1.2**
 - 随包上游引擎：**`coopani-world-journey` 2.23.2**（实际版本以 `/journey_debug` 为准）
 
 旅行引擎来自上游 [`coopani-world-journey`](https://www.npmjs.com/package/coopani-world-journey)
@@ -521,7 +521,7 @@ sidecar 也只有一个，所以**一个 AstrBot 进程只跑一个旅行，只�
 | 【旅行】发车模式 (`depart_mode`) | `pet_decide` | `pet_decide` 交给 LLM 自主决定、执行并回话 / `ask_user` 出发前先问 / `auto` 按天自动发车（旧模式） |
 | 【旅行】回家方式 (`return_home_mode`) | `ask` | `ask` 先问选择 / `travel` 真实在途 / `instant` 立刻飞回；`/journey_back` 可显式带 `travel`/`instant` |
 | 【旅行】是否自动同意结伴 (`auto_accept_invites`) | 开 | 勾选后收到池内找伴提醒时由 LLM 决策是否接约；主动消息开着会推送提醒，关着也在后台静默决策 |
-| 【旅行】白天景点排布模式 (`spot_scheduling_mode`) | `free` | `free` 由鱼自己看候选池排景点；`auto` 自动排满（旧行为） |
+| 【旅行】白天景点排布模式 (`spot_scheduling_mode`) | `auto` | `auto`（默认）按城市景点库自动排满；`free` 只排作息骨架，上午/下午空档会交给 LLM 看候选池用 `journey_set_slot` 自主安排，内部提醒不发到聊天，到兜底时间仍未排时上游自动补一处 |
 | 【旅行】工作日白天景点策略 (`weekday_spot_mode`) | `normal` | `normal` / `casual` 闲逛 / `meals_only` 仅三餐夜宿 |
 | 【旅行】等你模式 (`wait_mode`) | 关 | 按实际在线陪过的有效日计算停留与出门周数；门槛 `wait_day_min_minutes` 默认 60 分钟 |
 | 【旅行】旅费意愿分档 (`willingness_enabled`) | 开 | 配合记花销与预算判断能去多远；阈值 `will_stay_floor`/`will_short`/`will_long`/`will_far` 默认 1000/3000/6000/12000 元，填 0 关分档 |

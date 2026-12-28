@@ -70,9 +70,9 @@
   "spot_scheduling_mode": {
     "description": "【旅行】白天景点排布模式",
     "type": "string",
-    "default": "free",
-    "options": ["free", "auto"],
-    "hint": "free（默认）= 只排作息骨架，白天景点由鱼看候选池用 journey_set_slot 自己排；auto = 按城市景点库自动排满（旧行为）。"
+    "default": "auto",
+    "options": ["auto", "free"],
+    "hint": "auto（默认）= 按城市景点库自动排满（旧行为）；free = 只排作息骨架，白天空档会交给 LLM 看候选池并用 journey_set_slot 自主安排（不会把内部候选提示发出来问用户；到兜底时间仍未排时上游自动补第一处）。"
   },
   "weekday_spot_mode": {
     "description": "【旅行】工作日白天景点策略",

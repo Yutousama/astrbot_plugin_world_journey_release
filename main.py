@@ -59,6 +59,14 @@ from .invite_decision import (
     is_pool_invite_event,
     parse_decision,
 )
+from .spot_decision import (
+    SPOT_DECISION_MAX_STEPS,
+    SPOT_DECISION_SYSTEM_SUFFIX,
+    SPOT_DECISION_TIMEOUT_SECONDS,
+    is_spot_scheduling_reminder,
+    select_spot_decision_tools,
+    spot_decision_prompt,
+)
 from .maintenance import maintain_plugin_storage, seconds_until_maintenance
 from .profile_scope import (
     AccessDecision, ProfileScope, decide_access, event_plugin_allowed,
@@ -737,7 +745,7 @@ class WorldJourneyPlugin(Star):
             image_factory=self._maybe_report_image if mode in {"always", "probability"} else None,
             remember_report=self._remember_event_context,
             on_delivered=self._on_event_delivered,
-            event_handler=self._handle_pet_depart_reminder,
+            event_handler=self._handle_autonomous_reminder,
         )
         self.pump.start()
 
@@ -1288,13 +1296,13 @@ class WorldJourneyPlugin(Star):
                     return value
         return ""
 
-    def _make_pet_decide_event(self, target: str) -> AstrMessageEvent:
-        """给工具循环造一个真实 AstrMessageEvent，权限只会在本轮受限工具集里用。
+    def _make_decision_event(self, target: str, purpose: str) -> AstrMessageEvent:
+        """给自主决策的工具循环造一个真实 AstrMessageEvent。
 
         事件泵里没有用户消息对象，而工具执行器需要 event 来通过本插件的归属、
         会话规则与管理员门槛。它带的是主动消息 target；role 设为 admin 是因为
-        pet_decide 已经把发车决定权交给模型，并不是把任意管理员工具交给它：
-        本轮只传 depart_decision.DECISION_TOOL_NAMES 里的四个旅行工具。
+        配置已经把这项决定权交给模型，并不是把任意管理员工具交给它：每轮只传
+        对应 decision 模块白名单里的极少量旅行工具。
         """
         from astrbot.core.message.components import Plain
         from astrbot.core.platform.astr_message_event import AstrMessageEvent
@@ -1307,14 +1315,14 @@ class WorldJourneyPlugin(Star):
         message.type = session.message_type
         message.self_id = "astrbot"
         message.session_id = session.session_id
-        message.message_id = f"world-journey-depart-{int(time.time())}"
+        message.message_id = f"world-journey-{purpose}-{int(time.time())}"
         message.sender = MessageMember(user_id=session.session_id, nickname="System")
         message.message = [Plain("")]
         message.message_str = ""
         message.raw_message = ""
         meta = PlatformMetadata(
             name=session.platform_id,
-            description="world-journey internal pet_decide event",
+            description=f"world-journey internal {purpose} decision event",
             id=session.platform_id,
         )
         event = AstrMessageEvent("", message, meta, session.session_id)
@@ -1343,7 +1351,7 @@ class WorldJourneyPlugin(Star):
             base_prompt = await self.bridge.prompt()
         except Exception:
             base_prompt = ""
-        event = self._make_pet_decide_event(target)
+        event = self._make_decision_event(target, "depart")
         response = await asyncio.wait_for(
             self.context.tool_loop_agent(
                 event=event,
@@ -1398,6 +1406,93 @@ class WorldJourneyPlugin(Star):
             return True
         self._mark_depart_event_done(key)
         logger.info("[world-journey] pet_decide：LLM 已自行处理发车提醒并回话（%s）。", event.get("key"))
+        return True
+
+    # ---------------- free 白天空档：由 LLM 自主选景点，不向主人发内部提醒 ----------------
+    def _spot_event_done(self, key: str) -> bool:
+        done = self.state.get("spot_decision_done")
+        return isinstance(done, list) and key in done
+
+    def _mark_spot_event_done(self, key: str) -> None:
+        done = self.state.get("spot_decision_done")
+        keys = [str(item) for item in done if isinstance(item, str)] if isinstance(done, list) else []
+        if key not in keys:
+            keys.append(key)
+        self.state["spot_decision_done"] = keys[-100:]
+        self._save_state()
+
+    async def _handle_autonomous_reminder(self, event: dict[str, Any], target: str) -> bool:
+        """事件泵接管入口：发车与白天空档都由 LLM 自主决定，不把内部提醒发给主人。"""
+        if await self._handle_pet_depart_reminder(event, target):
+            return True
+        return await self._handle_spot_scheduling_reminder(event, target)
+
+    async def _decide_spot_scheduling(self, target: str, event_text: str) -> str:
+        """自由排景点：只让 LLM 看状态/排景点，工具完成后返回给主人的自然回话。"""
+        tools = select_spot_decision_tools(self._tools)
+        names = {str(getattr(tool, "name", "") or "") for tool in tools}
+        if "journey_now" not in names or "journey_set_slot" not in names:
+            raise RuntimeError("当前上游没有提供景点自主安排所需的旅行工具（journey_now / journey_set_slot）")
+        provider = await self._get_provider()
+        if provider is None:
+            raise RuntimeError("没有可用的 LLM provider")
+        provider_id = self._llm_provider_id(provider)
+        if not provider_id:
+            raise RuntimeError("取不到可用 LLM provider 的 id")
+        try:
+            base_prompt = await self.bridge.prompt()
+        except Exception:
+            base_prompt = ""
+        response = await asyncio.wait_for(
+            self.context.tool_loop_agent(
+                event=self._make_decision_event(target, "spot"),
+                chat_provider_id=provider_id,
+                prompt=spot_decision_prompt(event_text),
+                tools=ToolSet(tools=tools),
+                system_prompt=f"{base_prompt}\n\n{SPOT_DECISION_SYSTEM_SUFFIX}".strip(),
+                max_steps=SPOT_DECISION_MAX_STEPS,
+                tool_call_timeout=120,
+            ),
+            timeout=SPOT_DECISION_TIMEOUT_SECONDS,
+        )
+        return decision_reply(response)
+
+    async def _handle_spot_scheduling_reminder(self, event: dict[str, Any], target: str) -> bool:
+        """拦下 free 模式的空档提醒：交给 LLM 排，原文不外发、也不问主人。"""
+        if not is_spot_scheduling_reminder(event):
+            return False
+        key = decision_event_key(event, target)
+        if not key:
+            return True
+        if self._spot_event_done(key):
+            logger.info("[world-journey] free：这条景点提醒已处理过，忽略重复事件（%s）。", event.get("key"))
+            return True
+        mode = str(self.cfg.get("spot_scheduling_mode") or "auto").strip().lower()
+        if mode != "free":
+            logger.info("[world-journey] 当前景点排布模式不是 free，忽略旧提醒（%s）。", event.get("key"))
+            return True
+        if not self._owner_ready() or not self._target_allowed(target):
+            return True
+        if not await self.session_policy.allows(target):
+            return True
+        logger.info("[world-journey] free：把白天空档交给 LLM 自主安排（%s）。", event.get("key"))
+        try:
+            text = await self._decide_spot_scheduling(target, str(event.get("text") or ""))
+            if text:
+                if self._owner_ready() and self._target_allowed(target) and await self.session_policy.allows(target):
+                    await self._deliver(target, text, None)
+                else:
+                    logger.info("[world-journey] free：LLM 已安排，但目标已不在归属/会话允许范围内，跳过回话。")
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.warning(
+                "[world-journey] free：LLM 自主安排失败，不发送内部候选提醒；到兜底时间上游会自动补一处：%s",
+                exc,
+            )
+            return True
+        self._mark_spot_event_done(key)
+        logger.info("[world-journey] free：LLM 已完成白天空档的自主安排（%s）。", event.get("key"))
         return True
 
     # ---------------- 是否自动同意结伴 ----------------
@@ -3200,13 +3295,17 @@ class WorldJourneyPlugin(Star):
                             str(item) for item in raw.get("invite_decision_done", [])[-100:]
                             if isinstance(item, str)
                         ] if isinstance(raw.get("invite_decision_done"), list) else [],
+                        "spot_decision_done": [
+                            str(item) for item in raw.get("spot_decision_done", [])[-100:]
+                            if isinstance(item, str)
+                        ] if isinstance(raw.get("spot_decision_done"), list) else [],
                     }
         except Exception:
             pass
         return {
             "last_seq": 0, "last_umo": "", "last_umo_owner": "", "event_log_id": "",
             "owner_profile": "", "invite_decision_done": [], "auto_update_attempt_date": "",
-            "auto_update_last_result": "", "depart_decision_done": [],
+            "auto_update_last_result": "", "depart_decision_done": [], "spot_decision_done": [],
         }
 
     def _save_state(self) -> None:
