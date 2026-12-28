@@ -1467,7 +1467,7 @@ class WorldJourneyPlugin(Star):
         if self._spot_event_done(key):
             logger.info("[world-journey] free：这条景点提醒已处理过，忽略重复事件（%s）。", event.get("key"))
             return True
-        mode = str(self.cfg.get("spot_scheduling_mode") or "auto").strip().lower()
+        mode = str(self.cfg.get("spot_scheduling_mode") or "free").strip().lower()
         if mode != "free":
             logger.info("[world-journey] 当前景点排布模式不是 free，忽略旧提醒（%s）。", event.get("key"))
             return True

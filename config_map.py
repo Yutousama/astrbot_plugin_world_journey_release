@@ -170,10 +170,10 @@ def build_engine_config(
 
     # 老配置缺这个键时也按新默认接入公共 Hub；显式留空则尊重为不接入。
     engine.setdefault("hubUrl", DEFAULT_HUB_URL)
-    # 上游默认 spotSchedulingMode=free；AstrBot 的默认是 auto（按城市景点库自动排满）。
-    # 老配置里没有这一格或为空时，必须显式写 auto，否则会落到上游默认的 free。
+    # 沿用上游原设计：spotSchedulingMode 默认 free（由鱼自行看候选池安排）。
+    # 老配置里没有这一格或为空时，也显式落回 free。
     if not str(engine.get("spotSchedulingMode") or "").strip():
-        engine["spotSchedulingMode"] = "auto"
+        engine["spotSchedulingMode"] = "free"
 
     _migrate_max_trip(config, engine, log)
     _migrate_image_compat(config, engine, log)
